@@ -226,6 +226,8 @@ Make sure the backend is running before using frontend features that require API
 | GET | `/api/network-quality` | Measure network quality using the backend ping test |
 | GET | `/api/dns-check` | Check whether the backend server can resolve a fixed hostname |
 | GET | `/api/network-protocols` | Check IPv4 and IPv6 connectivity independently |
+| GET / PUT | `/api/alert-thresholds` | Read or update configurable latency, jitter and packet-loss warning thresholds |
+| POST | `/api/alert-thresholds/reset` | Restore safe default warning thresholds |
 
 | GET | `/api/diagnostic-profiles` | List the available diagnostic profiles |
 | GET | `/api/network-quality` | Measure network quality using the backend ping test. Optional `?profile=<id>` runs a diagnostic profile |

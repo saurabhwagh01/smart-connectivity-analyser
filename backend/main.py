@@ -1,4 +1,4 @@
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Body
 
 from fastapi.encoders import jsonable_encoder
 
@@ -52,6 +52,14 @@ import statistics
 from datetime import date, datetime, timedelta, timezone
 
 from backend.dns_check import check_dns
+from backend.network_thresholds import (
+    InvalidNetworkThresholds,
+    evaluate_network_alerts,
+    get_default_thresholds,
+    get_network_thresholds,
+    reset_network_thresholds,
+    set_network_thresholds,
+)
 
 # ============================================================
 # AI MODEL IMPORTS
@@ -812,6 +820,9 @@ def measure_ping(packet_count=DEFAULT_PACKET_COUNT):
     if packet_loss is None:
         packet_loss = ((packet_count - len(ping_times)) / packet_count) * 100
 
+    thresholds = get_network_thresholds()
+    is_custom = thresholds != get_default_thresholds()
+
     if len(ping_times) == 0:
         return {
             "target": target,
@@ -823,6 +834,8 @@ def measure_ping(packet_count=DEFAULT_PACKET_COUNT):
             "max_ping_ms": None,
             "jitter_ms": None,
             "status": "unreachable",
+            "thresholds": thresholds,
+            "alerts": [],
         }
 
     average_ping = statistics.mean(ping_times)
@@ -836,14 +849,24 @@ def measure_ping(packet_count=DEFAULT_PACKET_COUNT):
     else:
         jitter = 0.0
 
-    if average_ping <= 50:
-        status = "excellent"
-    elif average_ping <= 100:
-        status = "good"
-    elif average_ping <= 200:
-        status = "average"
+    metrics_for_alerts = {
+        "ping_ms": round(average_ping, 2),
+        "jitter_ms": round(jitter, 2),
+        "packet_loss": round(packet_loss, 2),
+    }
+    alerts = evaluate_network_alerts(metrics_for_alerts, thresholds)
+
+    if is_custom:
+        status = "poor" if alerts else "excellent"
     else:
-        status = "poor"
+        if average_ping <= 50:
+            status = "excellent"
+        elif average_ping <= 100:
+            status = "good"
+        elif average_ping <= 200:
+            status = "average"
+        else:
+            status = "poor"
 
     return {
         "target": target,
@@ -856,12 +879,52 @@ def measure_ping(packet_count=DEFAULT_PACKET_COUNT):
         "jitter_ms": round(jitter, 2),
         "samples": ping_times,
         "status": status,
+        "thresholds": thresholds,
+        "alerts": alerts,
     }
 
 
 @app.get("/api/diagnostic-profiles")
 def get_diagnostic_profiles():
     return {"default": None, "profiles": list_profiles()}
+
+
+def threshold_response():
+    thresholds = get_network_thresholds()
+    return {
+        "thresholds": thresholds,
+        "defaults": get_default_thresholds(),
+        "units": {
+            "latency_ms": "ms",
+            "jitter_ms": "ms",
+            "packet_loss_percent": "%",
+        },
+    }
+
+
+@app.get("/api/alert-thresholds")
+@app.get("/api/thresholds")
+def get_alert_thresholds():
+    return threshold_response()
+
+
+@app.put("/api/alert-thresholds")
+@app.put("/api/thresholds")
+def update_alert_thresholds(values: dict = Body(...)):
+    try:
+        updated = set_network_thresholds(values)
+    except InvalidNetworkThresholds as error:
+        raise HTTPException(status_code=422, detail=str(error))
+    response = threshold_response()
+    response["thresholds"] = updated
+    return response
+
+
+@app.post("/api/alert-thresholds/reset")
+@app.post("/api/thresholds/reset")
+def reset_alert_thresholds():
+    reset_network_thresholds()
+    return threshold_response()
 
 
 @app.get("/api/network-quality")

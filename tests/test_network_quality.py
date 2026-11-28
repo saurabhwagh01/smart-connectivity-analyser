@@ -194,3 +194,72 @@ def test_network_quality_response_keeps_legacy_fields(client, monkeypatch):
     }.issubset(data)
 
 
+def test_alert_threshold_defaults_are_safe(client):
+    main.reset_network_thresholds()
+
+    response = client.get("/api/alert-thresholds")
+
+    assert response.status_code == 200
+    assert response.json()["thresholds"] == {
+        "latency_ms": 100.0,
+        "jitter_ms": 20.0,
+        "packet_loss_percent": 2.0,
+    }
+    assert response.json()["units"]["latency_ms"] == "ms"
+
+
+def test_custom_alert_thresholds_change_status_and_explanation(client, monkeypatch):
+    fake_ping(monkeypatch, stdout=LINUX_OUTPUT)
+
+    update = client.put(
+        "/api/alert-thresholds",
+        json={
+            "latency_ms": 10,
+            "jitter_ms": 2,
+            "packet_loss_percent": 5,
+        },
+    )
+    assert update.status_code == 200
+
+    response = client.get("/api/network-quality")
+    data = response.json()
+
+    assert data["status"] == "poor"
+    assert any(alert["metric"] == "latency" for alert in data["alerts"])
+    assert any(alert["metric"] == "jitter" for alert in data["alerts"])
+    assert any(alert["metric"] == "packet_loss" for alert in data["alerts"])
+
+    client.post("/api/alert-thresholds/reset")
+
+
+def test_alert_threshold_rejects_invalid_range_and_unit(client):
+    response = client.put(
+        "/api/alert-thresholds",
+        json={"latency_ms": "100ms", "jitter_ms": 20, "packet_loss_percent": 2},
+    )
+
+    assert response.status_code == 422
+    assert "must be a number" in response.json()["detail"]
+
+    response = client.put(
+        "/api/alert-thresholds",
+        json={"latency_ms": 6000, "jitter_ms": 20, "packet_loss_percent": 2},
+    )
+    assert response.status_code == 422
+    assert "latency_ms" in response.json()["detail"]
+
+
+def test_missing_metrics_do_not_create_alerts(client, monkeypatch):
+    fake_ping(
+        monkeypatch,
+        stdout="10 packets transmitted, 0 received, 100% packet loss",
+    )
+
+    data = client.get("/api/network-quality").json()
+
+    assert data["status"] == "unreachable"
+    assert data["ping_ms"] is None
+    assert data["jitter_ms"] is None
+    assert data["alerts"] == []
+
+

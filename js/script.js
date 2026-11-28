@@ -30,6 +30,26 @@ let savedLocations = [];
 let metricsRestoredFromHistory = false;
 let offlineClearedMetrics = false;
 let wasDeviceOffline = false;
+let alertThresholds = {
+    latency_ms: 100,
+    jitter_ms: 20,
+    packet_loss_percent: 2
+};
+
+const _alertThresholds =
+    typeof require === "function"
+        ? require("./alert-thresholds.js")
+        : {
+            DEFAULT_ALERT_THRESHOLDS: globalThis.DEFAULT_ALERT_THRESHOLDS,
+            validateAlertThresholds: globalThis.validateAlertThresholds,
+            evaluateNetworkAlerts: globalThis.evaluateNetworkAlerts
+        };
+
+var {
+    DEFAULT_ALERT_THRESHOLDS,
+    validateAlertThresholds,
+    evaluateNetworkAlerts
+} = _alertThresholds;
 
 let currentMetrics = {
     download: null,
@@ -156,6 +176,7 @@ async function initializeApplication() {
     wasDeviceOffline = isDeviceOffline();
 
     setupButtons();
+    await loadAlertThresholds();
     await loadDiagnosticProfiles();
     setupNetworkListeners();
     detectNetworkType();
@@ -232,6 +253,9 @@ function setupButtons() {
             updateForecastChart(latestForecastData, event.target.value);
         }
     });
+
+    $("saveAlertThresholds")?.addEventListener("click", saveAlertThresholds);
+    $("resetAlertThresholds")?.addEventListener("click", resetAlertThresholds);
 }
 
 const STATUS_INDICATOR_CLASSES = Object.freeze([
@@ -266,6 +290,95 @@ var {
     resolveDashboardDisplayState
 } = _networkStatus;
 
+async function loadAlertThresholds() {
+    try {
+        const response = await fetch(`${API_BASE}/alert-thresholds`, {
+            method: "GET",
+            cache: "no-store"
+        });
+        if (response.ok) {
+            const data = await response.json();
+            alertThresholds = validateAlertThresholds(data.thresholds);
+        }
+    } catch (error) {
+        try {
+            const saved = typeof localStorage !== "undefined"
+                ? localStorage.getItem("networkAlertThresholds")
+                : null;
+            if (saved) {
+                alertThresholds = validateAlertThresholds(JSON.parse(saved));
+            } else {
+                alertThresholds = { ...DEFAULT_ALERT_THRESHOLDS };
+            }
+        } catch (validationError) {
+            alertThresholds = { ...DEFAULT_ALERT_THRESHOLDS };
+        }
+    }
+
+    $("alertLatency")?.setAttribute("value", alertThresholds.latency_ms);
+    if ($("alertLatency")) $("alertLatency").value = alertThresholds.latency_ms;
+    if ($("alertJitter")) $("alertJitter").value = alertThresholds.jitter_ms;
+    if ($("alertPacketLoss")) {
+        $("alertPacketLoss").value = alertThresholds.packet_loss_percent;
+    }
+}
+
+async function saveAlertThresholds() {
+    const candidate = {
+        latency_ms: Number($("alertLatency")?.value),
+        jitter_ms: Number($("alertJitter")?.value),
+        packet_loss_percent: Number($("alertPacketLoss")?.value)
+    };
+
+    try {
+        const normalized = validateAlertThresholds(candidate);
+        const response = await fetch(`${API_BASE}/alert-thresholds`, {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(normalized)
+        });
+        if (!response.ok) {
+            const error = await readApiError(response);
+            throw new Error(error);
+        }
+        alertThresholds = normalized;
+        if (typeof localStorage !== "undefined") {
+            localStorage.setItem("networkAlertThresholds", JSON.stringify(normalized));
+        }
+        setText("alertThresholdMessage", "Alert thresholds saved.");
+        updateDashboard();
+        updateNetworkRecommendation();
+        showToast("Network alert thresholds saved.");
+    } catch (error) {
+        setText("alertThresholdMessage", error.message || "Invalid threshold values.");
+    }
+}
+
+async function resetAlertThresholds() {
+    try {
+        const response = await fetch(`${API_BASE}/alert-thresholds/reset`, {
+            method: "POST"
+        });
+        if (!response.ok) throw new Error("Could not reset alert thresholds.");
+        const data = await response.json();
+        alertThresholds = validateAlertThresholds(data.defaults);
+        if (typeof localStorage !== "undefined") {
+            localStorage.removeItem("networkAlertThresholds");
+        }
+        if ($("alertLatency")) $("alertLatency").value = alertThresholds.latency_ms;
+        if ($("alertJitter")) $("alertJitter").value = alertThresholds.jitter_ms;
+        if ($("alertPacketLoss")) {
+            $("alertPacketLoss").value = alertThresholds.packet_loss_percent;
+        }
+        setText("alertThresholdMessage", "Default alert thresholds restored.");
+        updateDashboard();
+        updateNetworkRecommendation();
+        showToast("Default alert thresholds restored.");
+    } catch (error) {
+        setText("alertThresholdMessage", error.message);
+    }
+}
+
 function clearLiveMetrics() {
     currentMetrics.download = null;
     currentMetrics.upload = null;
@@ -278,6 +391,38 @@ function clearLiveMetrics() {
 }
 
 function applyConnectivityStatusIndicator(score = currentMetrics.score) {
+    const alerts = isDeviceOffline()
+        ? []
+        : evaluateNetworkAlerts({
+            ping_ms: currentMetrics.ping,
+            jitter_ms: currentMetrics.jitter,
+            packet_loss: currentMetrics.packetLoss
+        }, alertThresholds);
+
+    if (alerts.length > 0) {
+        const alertIndicator = {
+            status: "Poor",
+            dotClass: "poor",
+            score: typeof score === "number" ? score : 0
+        };
+        if (typeof document !== "undefined") {
+            setText("status", alertIndicator.status);
+            const dot = $("networkStatusDot");
+            if (dot) {
+                dot.classList?.remove(...STATUS_INDICATOR_CLASSES);
+                dot.classList?.add(alertIndicator.dotClass);
+                if (dot.dataset) dot.dataset.status = "poor";
+                dot.setAttribute?.("aria-label", "Connectivity status: Poor");
+            }
+            const statusEl = $("status");
+            if (statusEl) {
+                statusEl.classList?.remove(...STATUS_INDICATOR_CLASSES);
+                statusEl.classList?.add(alertIndicator.dotClass);
+            }
+        }
+        return alertIndicator;
+    }
+
     const indicator = resolveConnectivityIndicator(score, {
         isOffline: isDeviceOffline(),
         isTesting: testInProgress
@@ -3278,10 +3423,17 @@ function updateNetworkRecommendation() {
     if (isDeviceOffline()) {
         recommendation =
             "No active internet connection detected. Check Wi-Fi, mobile data, or airplane mode settings.";
-
-    } else if (
+    } else {
+        const alerts = evaluateNetworkAlerts({
+            ping_ms: currentMetrics.ping,
+            jitter_ms: currentMetrics.jitter,
+            packet_loss: currentMetrics.packetLoss
+        }, alertThresholds);
+        if (alerts.length > 0) {
+            recommendation = alerts.join(" ");
+        } else if (
         currentMetrics.ping !== null &&
-        currentMetrics.ping > 100
+        currentMetrics.ping > alertThresholds.latency_ms
     ) {
         recommendation =
             "High response latency detected. Try moving closer to your router or checking network congestion.";
@@ -3293,16 +3445,10 @@ function updateNetworkRecommendation() {
         recommendation =
             "Download speed is low. Check background downloads and router placement.";
 
-    } else if (
-        currentMetrics.packetLoss !== null &&
-        currentMetrics.packetLoss > 2
-    ) {
-        recommendation =
-            "Packet loss detected. Check your router, Wi-Fi signal and network connection.";
-
     } else if (currentMetrics.score >= 80) {
         recommendation =
             "Your measured network performance looks good.";
+    }
     }
 
     setText("recommendation", recommendation);
@@ -3667,7 +3813,13 @@ if (typeof module !== "undefined" && module.exports) {
         loadConnectivityForecast,
         renderForecastSection,
         formatProtocolSummary,
-        runNetworkProtocolTest
+        runNetworkProtocolTest,
+        DEFAULT_ALERT_THRESHOLDS,
+        validateAlertThresholds,
+        evaluateNetworkAlerts,
+        loadAlertThresholds,
+        saveAlertThresholds,
+        resetAlertThresholds
     };
 }
 /* =========================================================

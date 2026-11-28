@@ -467,6 +467,33 @@
     </div>
   </section>
 
+  <!-- NETWORK QUALITY ALERT THRESHOLDS -->
+  <section class="glass-card p-5 md:p-6 space-y-4" aria-labelledby="alertThresholdHeading">
+    <div>
+      <h2 id="alertThresholdHeading" class="text-lg font-bold">Network Alert Thresholds</h2>
+      <p class="text-xs text-slate-600">Configure warning limits for latency, jitter and packet loss.</p>
+    </div>
+    <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+      <label class="history-filter-group" for="alertLatency">
+        <span>Latency (ms)</span>
+        <input id="alertLatency" type="number" min="0" max="5000" step="0.1" value="100">
+      </label>
+      <label class="history-filter-group" for="alertJitter">
+        <span>Jitter (ms)</span>
+        <input id="alertJitter" type="number" min="0" max="1000" step="0.1" value="20">
+      </label>
+      <label class="history-filter-group" for="alertPacketLoss">
+        <span>Packet loss (%)</span>
+        <input id="alertPacketLoss" type="number" min="0" max="100" step="0.1" value="2">
+      </label>
+    </div>
+    <div class="flex flex-wrap items-center gap-2">
+      <button id="saveAlertThresholds" type="button" class="control-btn">Save thresholds</button>
+      <button id="resetAlertThresholds" type="button" class="control-btn">Reset to defaults</button>
+      <p id="alertThresholdMessage" class="text-xs text-slate-600" role="status" aria-live="polite"></p>
+    </div>
+  </section>
+
   <!-- NETWORK HISTORY -->
   <section id="history" class="history-card glass-card p-5 md:p-6 space-y-4" aria-labelledby="historyHeading">
 
@@ -840,6 +867,7 @@
 <script src="js/connectivity-score.js"></script>
 <script src="js/metrics.js"></script>
 <script src="js/network-status.js"></script>
+<script src="js/alert-thresholds.js"></script>
 
 <!-- PRIMARY JAVASCRIPT -->
 <script src="js/script.js"></script>
