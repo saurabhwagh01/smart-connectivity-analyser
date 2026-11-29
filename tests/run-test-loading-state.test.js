@@ -16,10 +16,20 @@
  *    the loading state.
  * 5. A run that produces no measurements at all is reported as a
  *    failure and restores the previous metrics.
+ * 6. Intermediate Cloudflare bandwidth values stay out of
+ *    currentMetrics and the final onFinish values are the ones
+ *    committed — regression test for the PR #108 review: a partial
+ *    measurement must not block the final result.
+ * 7. Intermediate values alone do not count as a successful
+ *    measurement: a run with no final result fails and restores the
+ *    previous metrics.
  *
  * No real network is used: fetch is stubbed, and the Cloudflare
  * Speedtest dynamic import fails (unsupported URL scheme in Node) and
- * is handled by the implementation as "no bandwidth result".
+ * is handled by the implementation as "no bandwidth result". The
+ * Cloudflare onFinish result is therefore delivered through
+ * applyBandwidthMetrics(), exactly as startNetworkTest() does when the
+ * Cloudflare promise resolves.
  */
 
 const test = require("node:test");
@@ -109,7 +119,13 @@ function el(id) {
 // `document` is already defined, and initialisation needs a real browser
 // (window, localStorage, timers). The stub is installed below so the
 // exported functions can run against it in Node.
-const { smartConnectivity: api } = require("../js/script.js");
+const {
+    smartConnectivity: api,
+    recordLiveBandwidthResult,
+    getLiveBandwidthMetrics,
+    applyBandwidthMetrics,
+    hasNewMeasurements,
+} = require("../js/script.js");
 
 global.document = {
     getElementById: (id) => elements[id] || null,
@@ -333,6 +349,86 @@ test("a run with no measurements at all is a failure and restores the previous m
     assert.match(el("testMessage").textContent, /failed/i);
     assert.equal(el("download").textContent, "85.4");
     assert.equal(el("upload").textContent, "42.1");
+    assert.equal(api.getCurrentNetworkData().download, 85.4);
+    assert.equal(el("startTest").getAttribute("aria-busy"), "false");
+    assert.equal(el("startTestLabel").textContent, "Start Test");
+});
+
+test("final Cloudflare measurements win over intermediate values", async () => {
+    await runSuccessfulTest(FIRST_METRICS);
+
+    // Start a second run whose backend response is held back, so the
+    // test is in-flight while intermediate values arrive.
+    backendBehaviour = "pending";
+    backendDeferred = deferred();
+
+    const run = api.startNetworkTest();
+
+    assert.equal(el("download").textContent, "85.4");
+
+    // An intermediate download arrives mid-test (onResultsChange).
+    // It must stay out of currentMetrics: the dashboard keeps showing
+    // the previous result and the final value is not blocked.
+    recordLiveBandwidthResult("download", 12300000); // 12.3 Mbps
+    assert.equal(api.getCurrentNetworkData().download, null);
+    assert.equal(getLiveBandwidthMetrics().download, 12.3);
+    assert.equal(el("download").textContent, "85.4");
+
+    // The final onFinish result arrives: apply it the same way
+    // startNetworkTest does when the Cloudflare promise resolves.
+    applyBandwidthMetrics({ download: 120, upload: 60 });
+    assert.equal(api.getCurrentNetworkData().download, 120);
+
+    // Backend returns ping/jitter/loss only: no bandwidth of its own,
+    // so the committed bandwidth can only come from the final result.
+    backendDeferred.resolve({
+        ok: true,
+        json: async () => ({
+            ping_ms: 10,
+            jitter_ms: 1,
+            packet_loss: 0.5,
+        }),
+    });
+    await run;
+
+    // The committed result is the final measurement, not the
+    // intermediate one.
+    assert.equal(el("download").textContent, "120.0");
+    assert.equal(el("upload").textContent, "60.0");
+    assert.equal(api.getCurrentNetworkData().download, 120);
+    assert.equal(el("testMessage").textContent, "Network test completed successfully.");
+    assert.equal(el("startTest").getAttribute("aria-busy"), "false");
+});
+
+test("intermediate bandwidth values alone do not count as a successful measurement", async () => {
+    await runSuccessfulTest(FIRST_METRICS);
+
+    backendBehaviour = "pending";
+    backendDeferred = deferred();
+
+    const run = api.startNetworkTest();
+
+    // Only intermediate values arrive; the final Cloudflare result
+    // never comes (onError/timeout resolves with nulls in the real run).
+    recordLiveBandwidthResult("download", 12300000); // 12.3 Mbps
+    recordLiveBandwidthResult("upload", 9900000); // 9.9 Mbps
+
+    // Intermediates must not leak into the committed metrics or make
+    // the run look like it measured something.
+    assert.equal(api.getCurrentNetworkData().download, null);
+    assert.equal(hasNewMeasurements(), false);
+
+    // Backend returns nothing usable either.
+    backendDeferred.resolve({
+        ok: true,
+        json: async () => ({}),
+    });
+    await run;
+
+    // The run fails and the previous results are restored — the
+    // intermediate values are not committed.
+    assert.match(el("testMessage").textContent, /failed/i);
+    assert.equal(el("download").textContent, "85.4");
     assert.equal(api.getCurrentNetworkData().download, 85.4);
     assert.equal(el("startTest").getAttribute("aria-busy"), "false");
     assert.equal(el("startTestLabel").textContent, "Start Test");
