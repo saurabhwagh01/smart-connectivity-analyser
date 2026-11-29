@@ -185,6 +185,37 @@ function resolveConnectivityIndicator(
     };
 }
 
+/**
+ * How packet loss was measured, as reported by /api/network-quality
+ * (`method`). ICMP packet loss and a TCP connection failure rate are
+ * different measurements, so the dashboard must say which one it shows.
+ */
+function normalizePacketLossMethod(method) {
+    return method === "icmp" || method === "tcp" ? method : null;
+}
+
+function describePacketLossMethod(method) {
+    switch (normalizePacketLossMethod(method)) {
+        case "icmp":
+            return {
+                method: "icmp",
+                label: "Measured with ICMP ping",
+                detail: "Packet loss measured with ICMP echo requests (ping)."
+            };
+        case "tcp":
+            return {
+                method: "tcp",
+                label: "TCP connection failures, not ICMP packet loss",
+                detail:
+                    "Ping is unavailable on the server, so this is the share " +
+                    "of failed TCP connection attempts. It is an estimate " +
+                    "and not ICMP packet loss."
+            };
+        default:
+            return { method: null, label: "", detail: "" };
+    }
+}
+
 function resolveDashboardDisplayState(
     metrics = {},
     {
@@ -200,6 +231,7 @@ function resolveDashboardDisplayState(
             ping: "Unavailable",
             jitter: "Unavailable",
             packetLoss: "Unavailable",
+            packetLossMethod: describePacketLossMethod(null),
             score: 0,
             metricsSubtitle: "Offline — live measurements unavailable",
             indicator: resolveConnectivityIndicator(0, {
@@ -219,6 +251,13 @@ function resolveDashboardDisplayState(
         ping: _metricsMod.formatMetric(metrics.ping),
         jitter: _metricsMod.formatMetric(metrics.jitter),
         packetLoss: _metricsMod.formatMetric(metrics.packetLoss),
+        // Only describe a method when there is a packet loss value to describe.
+        packetLossMethod: describePacketLossMethod(
+            Number.isFinite(Number(metrics.packetLoss)) &&
+                metrics.packetLoss !== null
+                ? metrics.packetLossMethod
+                : null
+        ),
         score,
         metricsSubtitle: isHistoryRestored
             ? "Last recorded measurements (run a test for live metrics)"
@@ -236,6 +275,8 @@ function resolveDashboardDisplayState(
         root.isDeviceOffline = isDeviceOffline;
         root.resolveConnectivityIndicator = resolveConnectivityIndicator;
         root.resolveDashboardDisplayState = resolveDashboardDisplayState;
+        root.describePacketLossMethod = describePacketLossMethod;
+        root.normalizePacketLossMethod = normalizePacketLossMethod;
     }
 
     if (typeof module !== "undefined" && module.exports) {
@@ -244,7 +285,9 @@ function resolveDashboardDisplayState(
             resolveNetworkType,
             isDeviceOffline,
             resolveConnectivityIndicator,
-            resolveDashboardDisplayState
+            resolveDashboardDisplayState,
+            describePacketLossMethod,
+            normalizePacketLossMethod
         };
     }
 })(typeof globalThis !== "undefined" ? globalThis : this);
