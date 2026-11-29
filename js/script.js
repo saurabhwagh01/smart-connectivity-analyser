@@ -83,6 +83,17 @@ const ANOMALY_METRIC_LABELS = Object.freeze({
 // after the reset would only preserve the null values (PR #66 review).
 let previousMetrics = null;
 
+// Latest intermediate (partial) Cloudflare bandwidth values, kept
+// separate from currentMetrics (PR #108 review): onResultsChange fires
+// repeatedly while the speed test runs, and those partial values must
+// never block the final onFinish result or count as a completed
+// measurement. They are only ever live values — the committed result
+// comes from applyBandwidthMetrics() with the onFinish values.
+let liveBandwidthMetrics = {
+    download: null,
+    upload: null
+};
+
 function setText(id, value) {
     const element = $(id);
     if (element) element.textContent = value;
@@ -1637,6 +1648,12 @@ async function startNetworkTest() {
         score: 0
     };
 
+    // A new run starts with no intermediate bandwidth values either.
+    liveBandwidthMetrics = {
+        download: null,
+        upload: null
+    };
+
     updateDashboard();
 
     try {
@@ -2292,27 +2309,27 @@ async function runCloudflareBandwidthTest() {
                 try {
                     if (isDeviceOffline()) return;
 
-                    // Live partial values go into currentMetrics only;
-                    // they are displayed after the test completes, so the
-                    // dashboard keeps showing the previous results meanwhile.
+                    // Intermediate values are kept in
+                    // liveBandwidthMetrics, NOT in currentMetrics
+                    // (PR #108 review): writing them into
+                    // currentMetrics let a partial measurement block
+                    // the final onFinish result in
+                    // applyBandwidthMetrics() and made
+                    // hasNewMeasurements() treat an incomplete run as
+                    // a success. The dashboard keeps showing the
+                    // previous results meanwhile.
                     if (type === "download") {
-                        const value =
-                            test.results?.getDownloadBandwidth?.();
-
-                        if (isValidMetric(value)) {
-                            currentMetrics.download =
-                                Number(value) / 1000000;
-                        }
+                        recordLiveBandwidthResult(
+                            "download",
+                            test.results?.getDownloadBandwidth?.()
+                        );
                     }
 
                     if (type === "upload") {
-                        const value =
-                            test.results?.getUploadBandwidth?.();
-
-                        if (isValidMetric(value)) {
-                            currentMetrics.upload =
-                                Number(value) / 1000000;
-                        }
+                        recordLiveBandwidthResult(
+                            "upload",
+                            test.results?.getUploadBandwidth?.()
+                        );
                     }
 
                 } catch (error) {
@@ -2402,6 +2419,37 @@ async function runCloudflareBandwidthTest() {
     }
 }
 
+/**
+ * Record an intermediate (partial) Cloudflare bandwidth value, in bits
+ * per second. It is stored in liveBandwidthMetrics only — never in
+ * currentMetrics — so a partial measurement can neither block the final
+ * result nor count as a completed measurement (PR #108 review).
+ */
+function recordLiveBandwidthResult(type, value) {
+    if (!isValidMetric(value)) return;
+
+    const mbps = Number(value) / 1000000;
+
+    if (type === "download") {
+        liveBandwidthMetrics.download = mbps;
+    } else if (type === "upload") {
+        liveBandwidthMetrics.upload = mbps;
+    }
+}
+
+function getLiveBandwidthMetrics() {
+    return { ...liveBandwidthMetrics };
+}
+
+/**
+ * Apply the FINAL Cloudflare bandwidth result. This is called only with
+ * the values from the onFinish callback (see
+ * runCloudflareBandwidthTest): intermediate onResultsChange values never
+ * reach this function — they are kept in liveBandwidthMetrics. A final
+ * value fills a slot only when it is still null, so a backend
+ * measurement (applied first by applyBackendMetrics) is never
+ * overwritten by the bandwidth test.
+ */
 function applyBandwidthMetrics(result) {
     if (!result) return;
 
@@ -3666,7 +3714,11 @@ if (typeof module !== "undefined" && module.exports) {
         loadConnectivityForecast,
         renderForecastSection,
         formatProtocolSummary,
-        runNetworkProtocolTest
+        runNetworkProtocolTest,
+        recordLiveBandwidthResult,
+        getLiveBandwidthMetrics,
+        applyBandwidthMetrics,
+        hasNewMeasurements
     };
 }
 /* =========================================================
