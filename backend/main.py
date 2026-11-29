@@ -62,9 +62,11 @@ if str(AI_BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(AI_BACKEND_DIR))
 
 from anomaly_explanation import build_anomaly_explanation
+from history_lock import history_write_lock
 
 try:
     import torch
+    from anomaly_calibration import load_calibration, resolve_artifact_set
     from ai_engine import (
         FEATURES,
         SEQUENCE_LENGTH,
@@ -213,11 +215,41 @@ AI_MODEL_DIR = BASE_DIR / "backend" / "models"
 AI_PREDICTION_MODEL_PATH = AI_MODEL_DIR / "connectivity_predictor.pt"
 AI_ANOMALY_MODEL_PATH = AI_MODEL_DIR / "anomaly_autoencoder.pt"
 AI_SCALER_PATH = AI_MODEL_DIR / "scaler.json"
+AI_CALIBRATION_PATH = AI_MODEL_DIR / "anomaly_calibration.json"
+# Versioned, atomically published model + scaler + calibration sets
+# (issue #40). Preferred over the flat legacy files above.
+AI_ANOMALY_ARTIFACT_DIR = AI_MODEL_DIR / "anomaly"
+
+LEGACY_THRESHOLD_METHOD = "mean_std(k=2) on training records"
+# Used only when no threshold has been set at all.
+DEFAULT_ANOMALY_THRESHOLD = 0.05
 
 ai_prediction_model = None
 ai_anomaly_model = None
 ai_scaler = None
 ai_anomaly_threshold = None
+# How the served threshold was obtained (issue #40).
+ai_anomaly_threshold_info = {
+    "source": None,
+    "method": None,
+    "calibration": None,
+    "calibration_message": None,
+    "artifact_version": None,
+    "artifact_message": None,
+}
+
+
+def legacy_training_threshold(errors):
+    """Pre-calibration threshold: mean + 2 std of in-sample errors."""
+
+    if not errors:
+        return DEFAULT_ANOMALY_THRESHOLD
+    mean_error = sum(errors) / len(errors)
+    variance = sum(
+        (value - mean_error) ** 2
+        for value in errors
+    ) / len(errors)
+    return mean_error + 2.0 * math.sqrt(variance)
 
 
 def load_ai_models():
@@ -225,13 +257,32 @@ def load_ai_models():
     global ai_anomaly_model
     global ai_scaler
     global ai_anomaly_threshold
+    global ai_anomaly_threshold_info
 
     if torch is None:
         return False, f"PyTorch/AI import failed: {AI_IMPORT_ERROR}"
 
+    # Prefer the published artifact set: its model, scaler and calibration
+    # were written together and verified against the manifest hashes.
+    artifact_set, artifact_message = resolve_artifact_set(AI_ANOMALY_ARTIFACT_DIR)
+    if artifact_set is not None:
+        model_path = artifact_set["model"]
+        scaler_path = artifact_set["scaler"]
+        calibration_path = artifact_set["calibration"]
+        artifact_version = artifact_set["version"]
+    else:
+        if artifact_message:
+            logger.warning(
+                "Ignoring published anomaly artifacts: %s", artifact_message
+            )
+        model_path = AI_ANOMALY_MODEL_PATH
+        scaler_path = AI_SCALER_PATH
+        calibration_path = AI_CALIBRATION_PATH
+        artifact_version = None
+
     required = [
-        AI_ANOMALY_MODEL_PATH,
-        AI_SCALER_PATH,
+        model_path,
+        scaler_path,
     ]
 
     missing = [str(path) for path in required if not path.exists()]
@@ -239,21 +290,49 @@ def load_ai_models():
         return False, f"Missing AI files: {', '.join(missing)}"
 
     try:
-        with open(AI_SCALER_PATH, "r", encoding="utf-8") as file:
+        with open(scaler_path, "r", encoding="utf-8") as file:
             ai_scaler = json.load(file)
 
         ai_anomaly_model = TransformerAutoencoder()
         ai_anomaly_model.load_state_dict(
             torch.load(
-                AI_ANOMALY_MODEL_PATH,
+                model_path,
                 map_location="cpu",
                 weights_only=True,
             )
         )
         ai_anomaly_model.eval()
 
-        # Establish an anomaly threshold from reconstruction errors
-        # on the same real measurements used during training.
+        # Prefer the validation-calibrated threshold, but only when it
+        # was computed for exactly this model file and scaler.
+        calibration, reason = load_calibration(
+            calibration_path,
+            model_path,
+            ai_scaler,
+            FEATURES,
+        )
+        if calibration is not None:
+            ai_anomaly_threshold = calibration["threshold"]
+            ai_anomaly_threshold_info = {
+                "source": "validation_calibration",
+                "method": calibration.get("method"),
+                "calibration": {
+                    "validation_records": calibration.get("validation_records"),
+                    "training_records": calibration.get("training_records"),
+                    "validation_period": calibration.get("validation_period"),
+                    "created_at": calibration.get("created_at"),
+                },
+                "calibration_message": None,
+                "artifact_version": artifact_version,
+                "artifact_message": artifact_message,
+            }
+            return True, "AI anomaly model and final prediction model loaded successfully."
+
+        if calibration_path.exists():
+            logger.warning("Ignoring anomaly calibration: %s", reason)
+
+        # Legacy fallback: reconstruction errors on the stored records,
+        # which may include the records the model was trained on.
         data = load_network_data()
         errors = []
 
@@ -272,17 +351,15 @@ def load_ai_models():
                 ).item()
                 errors.append(error_value)
 
-        if errors:
-            mean_error = sum(errors) / len(errors)
-            variance = sum(
-                (value - mean_error) ** 2
-                for value in errors
-            ) / len(errors)
-            ai_anomaly_threshold = (
-                mean_error + 2.0 * math.sqrt(variance)
-            )
-        else:
-            ai_anomaly_threshold = 0.05
+        ai_anomaly_threshold = legacy_training_threshold(errors)
+        ai_anomaly_threshold_info = {
+            "source": "legacy_training_errors" if errors else "default",
+            "method": LEGACY_THRESHOLD_METHOD if errors else "fixed 0.05",
+            "calibration": None,
+            "calibration_message": reason,
+            "artifact_version": artifact_version,
+            "artifact_message": artifact_message,
+        }
 
         return True, "AI anomaly model and final prediction model loaded successfully."
 
@@ -291,6 +368,14 @@ def load_ai_models():
         ai_anomaly_model = None
         ai_scaler = None
         ai_anomaly_threshold = None
+        ai_anomaly_threshold_info = {
+            "source": None,
+            "method": None,
+            "calibration": None,
+            "calibration_message": None,
+            "artifact_version": None,
+            "artifact_message": None,
+        }
         return False, f"AI model loading failed: {error}"
 
 
@@ -911,7 +996,11 @@ def save_network_test(data: NetworkTest):
 
 
 
-    with history_database(HISTORY_SAVE_ERROR) as connection:
+    # Held around the write and commit so the prediction model is never
+    # published between a record's commit and its own data check (#37).
+    with history_write_lock, history_database(
+        HISTORY_SAVE_ERROR
+    ) as connection:
         cursor = connection.cursor()
         cursor.execute(
             """
@@ -1174,11 +1263,28 @@ def ai_status():
         "message": AI_MODELS_MESSAGE,
         "prediction_model": {
             "name": "HistGradientBoosting",
-            "loaded": FINAL_PREDICTOR_READY,
+            **prediction_model_status(),
         },
         "anomaly_model": {
             "name": "Transformer Autoencoder",
             "loaded": ai_anomaly_model is not None,
+            "threshold": (
+                None
+                if ai_anomaly_threshold is None
+                else round(float(ai_anomaly_threshold), 6)
+            ),
+            "threshold_source": ai_anomaly_threshold_info.get("source"),
+            "threshold_method": ai_anomaly_threshold_info.get("method"),
+            "calibration": ai_anomaly_threshold_info.get("calibration"),
+            "calibration_message": ai_anomaly_threshold_info.get(
+                "calibration_message"
+            ),
+            "artifact_version": ai_anomaly_threshold_info.get(
+                "artifact_version"
+            ),
+            "artifact_message": ai_anomaly_threshold_info.get(
+                "artifact_message"
+            ),
         },
         "records_available": len(data),
         "sequence_length": SEQUENCE_LENGTH,
@@ -1189,9 +1295,56 @@ def ai_status():
 # AI PREDICTION - HISTGRADIENTBOOSTING
 # ============================================================
 
+def final_predictor_ready():
+    """Current readiness of the prediction model (it can change at runtime)."""
+
+    if final_predictor is None:
+        return False
+    return bool(getattr(final_predictor, "ready", FINAL_PREDICTOR_READY))
+
+
+def prediction_model_status(check_data=True):
+    """Readiness and training-data version details for the API."""
+
+    status = {"loaded": final_predictor_ready()}
+    if final_predictor is None or not hasattr(final_predictor, "status"):
+        return status
+
+    if check_data:
+        try:
+            final_predictor.check_staleness()
+        except sqlite3.Error:
+            logger.exception("Could not check prediction training data")
+
+    details = final_predictor.status()
+    status.update(
+        {
+            "stale": details["stale"],
+            "training_data_version": details["training_data_version"],
+            "training_records": details["training_records"],
+            "last_refresh_error": details["last_refresh_error"],
+        }
+    )
+    return status
+
+
 @app.get("/api/ai/prediction")
 def ai_prediction():
-    if not FINAL_PREDICTOR_READY:
+    model_refreshed = False
+    refresh = getattr(final_predictor, "refresh_if_stale", None)
+
+    if callable(refresh):
+        # Retrains only when eligible training data changed (issue #37).
+        try:
+            model_refreshed = refresh()
+        except sqlite3.Error:
+            logger.exception("Prediction model refresh failed")
+            raise HTTPException(
+                status_code=500,
+                detail="Could not refresh the prediction model.",
+            )
+
+    if not final_predictor_ready():
         raise HTTPException(
             status_code=503,
             detail=getattr(final_predictor, "message", AI_MODELS_MESSAGE),
@@ -1220,6 +1373,8 @@ def ai_prediction():
                 2,
             ),
             "predicted_quality": quality,
+            "model_refreshed": model_refreshed,
+            "model_status": prediction_model_status(check_data=False),
         }
 
     except Exception as error:
@@ -1285,7 +1440,13 @@ def ai_anomaly():
             ai_scaler,
         )
 
-        threshold = float(ai_anomaly_threshold or 0.05)
+        # A calibrated threshold of exactly 0.0 is valid, so only a
+        # missing threshold falls back to the default (not a falsy one).
+        threshold = float(
+            DEFAULT_ANOMALY_THRESHOLD
+            if ai_anomaly_threshold is None
+            else ai_anomaly_threshold
+        )
         if not math.isfinite(threshold):
             raise ValueError("The anomaly threshold is not finite.")
         is_anomaly = reconstruction_error > threshold
@@ -1300,6 +1461,8 @@ def ai_anomaly():
                 6,
             ),
             "threshold": round(threshold, 6),
+            "threshold_source": ai_anomaly_threshold_info.get("source"),
+            "threshold_method": ai_anomaly_threshold_info.get("method"),
             "status": (
                 "Anomaly detected"
                 if is_anomaly
@@ -1321,19 +1484,43 @@ def ai_anomaly():
 
 @app.get("/api/ai/analyze")
 def ai_analyze():
-    if not AI_MODELS_READY:
-        return {
-            "success": False,
-            "available": False,
-            "message": AI_MODELS_MESSAGE,
-            "prediction": None,
-            "anomaly": None,
-        }
+    results = {}
+    errors = {}
+
+    for name, analysis in (
+        ("prediction", ai_prediction),
+        ("anomaly", ai_anomaly),
+    ):
+        try:
+            results[name] = analysis()
+        except HTTPException as error:
+            # Keep the component failure useful to API clients without
+            # returning exception details that may expose implementation data.
+            errors[name] = {
+                "status_code": error.status_code,
+                "message": (
+                    "AI component is unavailable."
+                    if error.status_code == 503
+                    else "Analysis failed."
+                ),
+            }
+        except Exception:
+            errors[name] = {
+                "status_code": 500,
+                "message": "Analysis failed.",
+            }
+
+    succeeded = len(results)
+    failed = len(errors)
+    status = "success" if not failed else "error" if not succeeded else "partial"
 
     return {
-        "success": True,
-        "prediction": ai_prediction(),
-        "anomaly": ai_anomaly(),
+        "success": succeeded == 2,
+        "available": succeeded > 0,
+        "status": status,
+        "prediction": results.get("prediction"),
+        "anomaly": results.get("anomaly"),
+        "errors": errors,
     }
 
 
@@ -1404,7 +1591,9 @@ def delete_network_history():
 
 
 
-    with history_database(HISTORY_DELETE_ERROR) as connection:
+    with history_write_lock, history_database(
+        HISTORY_DELETE_ERROR
+    ) as connection:
         connection.execute("DELETE FROM network_tests")
         connection.commit()
 

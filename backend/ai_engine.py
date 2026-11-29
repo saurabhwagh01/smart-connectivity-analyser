@@ -17,13 +17,16 @@ from pathlib import Path
 import sqlite3
 import json
 import math
+import shutil
 
 import torch
 import torch.nn as nn
 
 if __package__:
+    from . import anomaly_calibration as calibration
     from .timestamps import canonical_sort_key, to_canonical_utc
 else:  # Imported directly from backend/ (as main.py does).
+    import anomaly_calibration as calibration
     from timestamps import canonical_sort_key, to_canonical_utc
 
 
@@ -41,6 +44,12 @@ MODEL_DIR.mkdir(parents=True, exist_ok=True)
 PREDICTION_MODEL_PATH = MODEL_DIR / "connectivity_predictor.pt"
 ANOMALY_MODEL_PATH = MODEL_DIR / "anomaly_autoencoder.pt"
 SCALER_PATH = MODEL_DIR / "scaler.json"
+# Calibrated anomaly artifacts are published as versioned sets here
+# (see anomaly_calibration.publish_artifact_set). The flat
+# ANOMALY_MODEL_PATH / SCALER_PATH files are the legacy artifacts, served
+# only until a set has been published.
+ANOMALY_ARTIFACT_DIR = MODEL_DIR / "anomaly"
+CALIBRATION_REPORT_PATH = BASE_DIR / "backend" / "anomaly_calibration_report.json"
 
 
 # ============================================================
@@ -617,37 +626,24 @@ def train_prediction_model(
 
 
 # ============================================================
-# TRAIN ANOMALY MODEL
+# TRAIN AND CALIBRATE ANOMALY MODEL (issue #40)
 # ============================================================
 
-def train_anomaly_model(
+def train_autoencoder(
+    records,
+    scaler,
     epochs=100,
-    learning_rate=0.001
+    learning_rate=0.001,
+    seed=42,
 ):
+    """Train a Transformer Autoencoder on ``records`` only."""
 
-    data = load_network_data()
-
-    if len(data) < MIN_TRAINING_RECORDS:
-
-        return {
-            "success": False,
-            "message": (
-                f"Insufficient training data. "
-                f"{len(data)}/{MIN_TRAINING_RECORDS} "
-                f"records available."
-            ),
-            "records": len(data),
-            "minimum_required": MIN_TRAINING_RECORDS,
-        }
-
-    scaler = calculate_scaler(data)
+    if seed is not None:
+        torch.manual_seed(seed)
 
     normalized = [
-        normalize_values(
-            item["values"],
-            scaler
-        )
-        for item in data
+        normalize_values(item["values"], scaler)
+        for item in records
     ]
 
     inputs = torch.tensor(
@@ -672,45 +668,280 @@ def train_anomaly_model(
 
         optimizer.zero_grad()
 
-        reconstructed = model(
-            inputs
-        )
+        reconstructed = model(inputs)
 
         target = inputs[:, -1, :]
 
-        loss = loss_function(
-            reconstructed,
-            target
-        )
+        loss = loss_function(reconstructed, target)
 
         loss.backward()
 
         optimizer.step()
 
-        final_loss = float(
-            loss.item()
+        final_loss = float(loss.item())
+
+    model.eval()
+
+    return model, final_loss
+
+
+def anomaly_reconstruction_errors(model, scaler, records):
+    """Per-record mean squared reconstruction error, as the API computes it."""
+
+    if not records:
+        return []
+
+    normalized = [
+        normalize_values(item["values"], scaler)
+        for item in records
+    ]
+
+    inputs = torch.tensor(
+        normalized,
+        dtype=torch.float32
+    ).unsqueeze(1)
+
+    model.eval()
+
+    with torch.no_grad():
+        reconstructed = model(inputs)
+
+    target = inputs[:, -1, :]
+
+    errors = torch.mean((reconstructed - target) ** 2, dim=1)
+
+    return [float(error) for error in errors]
+
+
+def _period(records):
+    if not records:
+        return None
+    return {
+        "start": records[0]["timestamp"],
+        "end": records[-1]["timestamp"],
+    }
+
+
+def calibrate_anomaly_model(
+    config=None,
+    data=None,
+    labels=None,
+    save=False,
+    artifact_dir=None,
+    strategies=calibration.DEFAULT_COMPARISON,
+):
+    """Train on the earliest records and calibrate on the held-out latest.
+
+    ``labels`` optionally maps canonical UTC timestamps to True (anomaly)
+    or False (normal). Labelled metrics are reported only for labelled
+    validation records and are never estimated without labels.
+
+    With ``save=True`` the model, its training-only scaler and the
+    calibration are written as one new versioned set under
+    ``artifact_dir`` and published atomically, so the served threshold,
+    model and scaler always belong together.
+    """
+
+    config = config or calibration.CalibrationConfig()
+    artifact_dir = Path(artifact_dir or ANOMALY_ARTIFACT_DIR)
+
+    if data is None:
+        data = load_network_data()
+
+    # Reject an unknown strategy or bad parameters before training.
+    calibration.calculate_threshold([0.0, 1.0], config.strategy, **config.params)
+
+    try:
+        training, validation = calibration.chronological_split(
+            data,
+            config.validation_ratio,
+            config.min_training_records,
+            config.min_validation_records,
+        )
+    except calibration.InsufficientDataError as error:
+        return {
+            "success": False,
+            "message": str(error),
+            "records": len(data),
+        }
+
+    # The scaler is fitted on training records only: validation stays unseen.
+    scaler = calculate_scaler(training)
+
+    model, final_loss = train_autoencoder(
+        training,
+        scaler,
+        epochs=config.epochs,
+        learning_rate=config.learning_rate,
+        seed=config.seed,
+    )
+
+    training_errors = anomaly_reconstruction_errors(model, scaler, training)
+    validation_errors = anomaly_reconstruction_errors(model, scaler, validation)
+
+    threshold = calibration.calculate_threshold(
+        validation_errors,
+        config.strategy,
+        **config.params,
+    )
+
+    validation_labels = None
+    if labels:
+        validation_labels = [
+            labels.get(item["timestamp"]) for item in validation
+        ]
+        if all(label is None for label in validation_labels):
+            validation_labels = None
+
+    validation_statistics = calibration.error_statistics(validation_errors)
+    validation_exceedance = calibration.exceedance(validation_errors, threshold)
+
+    limitations = [
+        "The threshold is calibrated on the most recent records, which are "
+        "assumed to be mostly normal; anomalies in that period raise it.",
+        "A percentile threshold flags about (100 - q)% of validation records "
+        "by construction; that share is not a detection rate.",
+        f"Only {len(validation)} validation records were available; "
+        "thresholds from small samples are noisy (see stability).",
+    ]
+    if validation_labels is None:
+        limitations.append(
+            "No labelled anomalies were provided, so precision, recall and "
+            "F1 were not calculated."
         )
 
-    torch.save(
-        model.state_dict(),
-        ANOMALY_MODEL_PATH
+    report = {
+        "success": True,
+        "model": calibration.MODEL_NAME,
+        "evaluation_type": "Chronological train/validation split",
+        "config": config.to_dict(),
+        "total_complete_records": len(data),
+        "training_records": len(training),
+        "validation_records": len(validation),
+        "training_period": _period(training),
+        "validation_period": _period(validation),
+        "final_training_loss": final_loss,
+        "training_error_statistics": calibration.error_statistics(
+            training_errors
+        ),
+        "validation_error_statistics": validation_statistics,
+        "selected": {
+            "strategy": config.strategy,
+            "params": dict(config.params),
+            "method": calibration.describe_strategy(
+                config.strategy, config.params
+            ),
+            "threshold": threshold,
+            "validation": validation_exceedance,
+            "training": calibration.exceedance(training_errors, threshold),
+            "labelled_metrics": calibration.labelled_metrics(
+                validation_errors, validation_labels, threshold
+            ),
+        },
+        "comparison": calibration.compare_strategies(
+            validation_errors,
+            strategies,
+            validation_labels,
+        ),
+        "limitations": limitations,
+        "saved": False,
+    }
+
+    if save:
+        # Write a complete new artifact set that nothing serves yet, then
+        # publish it with one atomic manifest replace. If this is
+        # interrupted, the previously published set stays in service.
+        version = calibration.new_artifact_version(artifact_dir)
+        paths = calibration.artifact_set_paths(artifact_dir, version)
+        paths["directory"].mkdir(parents=True, exist_ok=False)
+
+        try:
+            torch.save(model.state_dict(), paths["model"])
+            calibration.write_json_atomic(paths["scaler"], scaler)
+            calibration.write_json_atomic(
+                paths["calibration"],
+                calibration.build_calibration(
+                    threshold=threshold,
+                    config=config,
+                    model_path=paths["model"],
+                    scaler=scaler,
+                    features=FEATURES,
+                    training_records=len(training),
+                    validation_records=len(validation),
+                    validation_statistics=validation_statistics,
+                    validation_exceedance=validation_exceedance,
+                    training_period=report["training_period"],
+                    validation_period=report["validation_period"],
+                ),
+            )
+            calibration.publish_artifact_set(artifact_dir, version)
+        except BaseException:
+            # Nothing was published: remove the partial set and keep
+            # serving the previous one.
+            shutil.rmtree(paths["directory"], ignore_errors=True)
+            raise
+
+        calibration.prune_artifact_sets(artifact_dir)
+
+        report["saved"] = True
+        report["artifacts"] = {
+            "version": version,
+            "manifest": str(artifact_dir / calibration.ARTIFACT_MANIFEST_NAME),
+            "model": str(paths["model"]),
+            "scaler": str(paths["scaler"]),
+            "calibration": str(paths["calibration"]),
+        }
+
+    return report
+
+
+def train_anomaly_model(
+    epochs=100,
+    learning_rate=0.001
+):
+    """Train, calibrate and save the anomaly model with its threshold."""
+
+    data = load_network_data()
+
+    if len(data) < MIN_TRAINING_RECORDS:
+
+        return {
+            "success": False,
+            "message": (
+                f"Insufficient training data. "
+                f"{len(data)}/{MIN_TRAINING_RECORDS} "
+                f"records available."
+            ),
+            "records": len(data),
+            "minimum_required": MIN_TRAINING_RECORDS,
+        }
+
+    report = calibrate_anomaly_model(
+        calibration.CalibrationConfig(
+            epochs=epochs,
+            learning_rate=learning_rate,
+        ),
+        data=data,
+        save=True,
     )
 
-    save_scaler(
-        scaler
-    )
+    if not report["success"]:
+        return report
 
     return {
         "success": True,
         "model": "Transformer Autoencoder",
         "records": len(data),
+        "training_records": report["training_records"],
+        "validation_records": report["validation_records"],
         "epochs": epochs,
-        "final_loss": final_loss,
-        "model_path": str(
-            ANOMALY_MODEL_PATH
-        ),
+        "final_loss": report["final_training_loss"],
+        "threshold": report["selected"]["threshold"],
+        "threshold_method": report["selected"]["method"],
+        "artifact_version": report["artifacts"]["version"],
+        "model_path": report["artifacts"]["model"],
+        "calibration_path": report["artifacts"]["calibration"],
     }
-
 
 # ============================================================
 # COMPLETE TRAINING

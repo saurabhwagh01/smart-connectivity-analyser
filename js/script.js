@@ -23,6 +23,7 @@ let savedMarkers = [];
 let sessionTimer = null;
 let sessionStartTime = Date.now();
 let lastTestTime = null;
+let lastCompletedDiagnostic = null;
 let downtimeSeconds = 0;
 let currentLocation = null;
 let sessionTests = [];
@@ -181,6 +182,7 @@ async function initializeApplication() {
 
     initializeMap();
     initializeChart();
+    checkBrowserCapabilities();
     loadSavedLocations();
 
     await loadNetworkHistory();
@@ -207,6 +209,10 @@ function setupButtons() {
     $("exportCSV")?.addEventListener(
         "click",
         exportHistoryToCSV
+    );
+    $("exportJSON")?.addEventListener(
+      "click",
+       exportDiagnosticToJSON
     );
 
     $("historyRange")?.addEventListener("change", (event) => {
@@ -579,13 +585,83 @@ function ensureMapReady() {
    LOCATION
    ========================================================= */
 
-function detectLocation() {
-    if (!navigator.geolocation) {
+function checkStorageCapability(storage) {
+    if (storage === undefined) {
+        try {
+            storage = typeof globalThis !== "undefined" ? globalThis.localStorage : null;
+        } catch (_) {
+            storage = null;
+        }
+    }
+    if (
+        !storage ||
+        typeof storage.setItem !== "function" ||
+        typeof storage.removeItem !== "function"
+    ) {
+        return {
+            supported: false,
+            message: "Saved locations are unavailable because browser storage is not supported."
+        };
+    }
+
+    const probeKey = `__sca_storage_check_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+    try {
+        storage.setItem(probeKey, "1");
+        storage.removeItem(probeKey);
+        return { supported: true, message: "Saved-location storage is available in this browser." };
+    } catch (error) {
+        try {
+            storage.removeItem(probeKey);
+        } catch (_) {
+            // Storage may be blocked entirely.
+        }
+        return {
+            supported: false,
+            message: "Saved locations are unavailable because browser storage is blocked or full."
+        };
+    }
+}
+
+function checkBrowserCapabilities() {
+    const geolocation = typeof navigator !== "undefined" ? navigator.geolocation : null;
+    const geolocationElement = $("geolocationCapability");
+    const storageElement = $("storageCapability");
+
+    if (geolocationElement) {
+        geolocationElement.textContent = geolocation &&
+            typeof geolocation.getCurrentPosition === "function"
+            ? "Location detection is supported. Your browser will ask before sharing your location."
+            : "Location detection is unavailable because this browser does not support geolocation.";
+    }
+
+    const storageResult = checkStorageCapability();
+    if (storageElement) storageElement.textContent = storageResult.message;
+
+    if (
+        geolocation &&
+        typeof navigator.permissions?.query === "function"
+    ) {
+        navigator.permissions.query({ name: "geolocation" }).then((permission) => {
+            if (permission.state === "denied" && geolocationElement) {
+                geolocationElement.textContent = "Location permission is blocked. Allow location access in browser site settings to use location detection.";
+            }
+        }).catch(() => {
+            // Permission queries are optional; the location request reports the actual outcome.
+        });
+    }
+}
+
+function detectLocation(geolocation = typeof navigator !== "undefined" ? navigator.geolocation : null) {
+    if (!geolocation || typeof geolocation.getCurrentPosition !== "function") {
         showToast("Geolocation is not supported.");
 
         setText(
             "locationResult",
             "Geolocation is not supported by this browser."
+        );
+        setText(
+            "geolocationCapability",
+            "Location detection is unavailable because this browser does not support geolocation."
         );
 
         return;
@@ -596,7 +672,7 @@ function detectLocation() {
         "Detecting your current location..."
     );
 
-    navigator.geolocation.getCurrentPosition(
+    geolocation.getCurrentPosition(
         (position) => {
             const latitude = position.coords.latitude;
             const longitude = position.coords.longitude;
@@ -641,6 +717,10 @@ function detectLocation() {
             if (error.code === 1) {
                 message =
                     "Location permission denied. Allow location access in your browser.";
+                setText(
+                    "geolocationCapability",
+                    "Location permission is blocked. Allow location access in browser site settings to use location detection."
+                );
             } else if (error.code === 2) {
                 message = "Location information is unavailable.";
             } else if (error.code === 3) {
@@ -1614,7 +1694,6 @@ async function startNetworkTest() {
     testInProgress = true;
     metricsRestoredFromHistory = false;
     offlineClearedMetrics = false;
-
     const button = $("startTest");
 
     // NEW: profile selection (null = original standard test)
@@ -1758,12 +1837,18 @@ async function startNetworkTest() {
 
         updateHistoryChart(sessionTests);
         updateSessionStatistics();
-
         // Do not save an empty record when every check failed.
         if (outcome?.state !== "error") {
             await saveNetworkTest(entry);
+
+            preserveLastCompletedDiagnostic(
+                outcome,
+                currentMetrics,
+                lastTestTime
+            );
+
             await loadConnectivityForecast();
-        }
+     }
 
         setText("testMessage", describeOutcome(profile, outcome));
 
@@ -1774,6 +1859,7 @@ async function startNetworkTest() {
                     ? "Diagnostic failed."
                     : "Network test completed."
         );
+        
 
     } catch (error) {
         console.error("Network test failed:", error);
@@ -1812,6 +1898,13 @@ async function startNetworkTest() {
             updateNetworkStatus();
         }
     }
+}
+function preserveLastCompletedDiagnostic(outcome, metrics, timestamp) {
+    if (outcome?.state === "error") return;
+    lastCompletedDiagnostic = {
+        ...metrics,
+        timestamp
+    };
 }
 /* =========================================================
    DIAGNOSTIC PROFILES
@@ -2595,10 +2688,8 @@ function updateDashboard() {
             "Your device is offline. Connect to a network first."
         );
     }
-
     updateSessionStatistics();
 }
-
 /* =========================================================
    APPLICATION READINESS
    ========================================================= */
@@ -3395,8 +3486,102 @@ async function saveNetworkTest(testData) {
             error.message
         );
     }
-}
 
+
+}
+function exportDiagnosticToJSON() {
+    if (!lastCompletedDiagnostic) {
+        showToast("No completed diagnostic available to export.");
+        return;
+    }
+
+    try {
+        const report = buildDiagnosticJSON(
+            lastCompletedDiagnostic
+        );
+
+        const json = JSON.stringify(report, null, 2);
+
+        const blob = new Blob(
+            [json],
+            { type: "application/json;charset=utf-8" }
+        );
+
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+
+        link.href = url;
+        const timestamp = report.diagnostic.timestamp;
+
+const datePart =
+    typeof timestamp === "string" && timestamp.length >= 10
+        ? timestamp.slice(0, 10)
+        : new Date().toISOString().slice(0, 10);
+
+link.download = `connectivity-diagnostic-${datePart}.json`;
+
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+
+        URL.revokeObjectURL(url);
+
+        showToast("Diagnostic JSON exported successfully.");
+    } catch (error) {
+        console.error("JSON export failed:", error);
+        showToast("Could not export diagnostic JSON.");
+    }
+}
+function buildDiagnosticJSON(diagnostic, exportedAt = new Date().toISOString()) {
+    const toMetric = (value, max = Infinity) =>
+    typeof value === "number" &&
+    Number.isFinite(value) &&
+    value >= 0 &&
+    value <= max
+        ? value
+        : null;
+
+const metrics = {
+    download_mbps: toMetric(diagnostic.download),
+    upload_mbps: toMetric(diagnostic.upload),
+    ping_ms: toMetric(diagnostic.ping),
+    jitter_ms: toMetric(diagnostic.jitter),
+    packet_loss_percent: toMetric(diagnostic.packetLoss, 100),
+    connectivity_score: toMetric(diagnostic.score, 100)
+};
+
+
+    const availableMetrics = Object.values(metrics)
+        .filter(value =>
+            typeof value === "number" &&
+            Number.isFinite(value)
+        ).length;
+
+    return {
+        schema_version: "1.0.0",
+        exported_at: exportedAt,
+        diagnostic: {
+            status: "completed",
+            result_status: availableMetrics === Object.keys(metrics).length
+                ? "complete"
+                : "partial",
+            timestamp: diagnostic.timestamp,
+            network_type: diagnostic.networkType ?? "Unknown"
+        },
+        measurement_metadata: {
+            source: "Smart Connectivity Analyser",
+            units: {
+                download_mbps: "Mbps",
+                upload_mbps: "Mbps",
+                ping_ms: "ms",
+                jitter_ms: "ms",
+                packet_loss_percent: "%",
+                connectivity_score: "score"
+            }
+        },
+        metrics
+    };
+}
 /* =========================================================
    CSV EXPORT
    ========================================================= */
@@ -3604,6 +3789,8 @@ const smartConnectivity = {
     checkBackendHealth,
     loadNetworkHistory,
     detectLocation,
+    checkBrowserCapabilities,
+    checkStorageCapability,
     saveLocation,
     findBetterArea,
     startNetworkTest,
@@ -3634,6 +3821,8 @@ if (typeof window !== "undefined") {
     window.calculateConnectivityScore =
         sharedCalculateConnectivityScore;
 
+    window.buildDiagnosticJSON = buildDiagnosticJSON;
+    window.exportDiagnosticToJSON = exportDiagnosticToJSON;
     window.getConnectivityStatus =
         getConnectivityStatus;
 
@@ -3703,8 +3892,13 @@ if (typeof module !== "undefined" && module.exports) {
         formatAnomalyMetric,
         loadNetworkHistory,
         normalizeHistoryItem,
+        buildDiagnosticJSON,
+        exportDiagnosticToJSON,
         applyHistoryMetricFilter,
         smartConnectivity,
+        detectLocation,
+        checkBrowserCapabilities,
+        checkStorageCapability,
         resolveNetworkType,
         detectNetworkType,
         formatDnsStatus,

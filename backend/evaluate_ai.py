@@ -2,15 +2,22 @@
 Smart Internet Connectivity Analyser
 AI Evaluation Script
 
-Runs a chronological 80/20 holdout evaluation without
-overwriting the existing trained models.
+Runs a chronological holdout evaluation without overwriting the
+existing trained models.
+
+* Prediction: the earliest 80% of records train, the latest 20% test.
+* Anomaly thresholds (issue #40): the same latest 20% is the test set.
+  The earlier 80% is split again chronologically into training records
+  (the autoencoder and its scaler) and validation records (threshold
+  calibration). Thresholds are chosen on validation errors only and then
+  scored on the independent test set, so no test record influences the
+  threshold it is evaluated with.
 
 Run from the project root:
     python backend/evaluate_ai.py
 """
 
 from pathlib import Path
-import sqlite3
 import math
 import json
 
@@ -22,65 +29,38 @@ from ai_engine import (
     SEQUENCE_LENGTH,
     ConnectivityPredictor,
     TransformerAutoencoder,
+    load_network_data,
+)
+from anomaly_calibration import (
+    DEFAULT_COMPARISON,
+    InsufficientDataError,
+    chronological_split,
+    error_statistics,
+    evaluate_on_test,
 )
 
 BASE_DIR = Path(__file__).resolve().parent.parent
-DB_PATH = BASE_DIR / "network_history.db"
 RESULT_PATH = BASE_DIR / "backend" / "ai_evaluation_results.json"
 
 TRAIN_RATIO = 0.80
+# Share of the pre-test records held out to calibrate anomaly thresholds
+# (0.25 of the first 80% = 20% of all records).
+ANOMALY_VALIDATION_RATIO = 0.25
+ANOMALY_MIN_TRAINING_RECORDS = 20
+ANOMALY_MIN_VALIDATION_RECORDS = 5
 SEED = 42
 
 
 def load_complete_data():
-    connection = sqlite3.connect(DB_PATH)
-    connection.row_factory = sqlite3.Row
+    """Complete records in real chronological order.
 
-    try:
-        rows = connection.execute(
-            """
-            SELECT timestamp, download_mbps, upload_mbps,
-                   ping_ms, jitter_ms, packet_loss,
-                   connectivity_score
-            FROM network_tests
-            ORDER BY timestamp ASC
-            """
-        ).fetchall()
-    finally:
-        connection.close()
+    Reuses ``ai_engine.load_network_data()``, which orders records by
+    their canonical UTC instant (then id), so stored timestamps with
+    different UTC offsets or formats are still ordered correctly
+    (issue #39). Text order of the timestamp column is not used.
+    """
 
-    data = []
-
-    for row in rows:
-        values = []
-        valid = True
-
-        for feature in FEATURES:
-            value = row[feature]
-
-            if value is None:
-                valid = False
-                break
-
-            try:
-                value = float(value)
-            except (TypeError, ValueError):
-                valid = False
-                break
-
-            if not math.isfinite(value):
-                valid = False
-                break
-
-            values.append(value)
-
-        if valid:
-            data.append({
-                "timestamp": row["timestamp"],
-                "values": values
-            })
-
-    return data
+    return load_network_data()
 
 
 def calculate_scaler(data):
@@ -382,6 +362,90 @@ def reconstruction_errors(
     ]
 
 
+def evaluate_anomaly(
+    development_data,
+    test_data,
+    epochs=100,
+    strategies=DEFAULT_COMPARISON,
+):
+    """Train, calibrate and test the anomaly thresholds without leakage.
+
+    ``development_data`` (everything before the test period) is split
+    chronologically into training and validation records. The model and
+    scaler see training records only, thresholds are calibrated on the
+    validation errors only, and every threshold is then scored on
+    ``test_data``, which played no part in choosing it.
+    """
+
+    try:
+        anomaly_train, anomaly_validation = chronological_split(
+            development_data,
+            ANOMALY_VALIDATION_RATIO,
+            ANOMALY_MIN_TRAINING_RECORDS,
+            ANOMALY_MIN_VALIDATION_RECORDS,
+        )
+        skipped_reason = None
+    except InsufficientDataError as error:
+        # Too little data for a separate validation period: still report
+        # the training-error baseline, but calibrate nothing.
+        anomaly_train, anomaly_validation = list(development_data), []
+        skipped_reason = str(error)
+
+    model, scaler = train_anomaly_model(anomaly_train, epochs=epochs)
+
+    train_errors = reconstruction_errors(model, scaler, anomaly_train)
+    test_errors = reconstruction_errors(model, scaler, test_data)
+
+    # Training-error baseline (kept for comparison with earlier results).
+    sorted_errors = sorted(train_errors)
+    threshold = sorted_errors[int(0.95 * (len(sorted_errors) - 1))]
+    anomaly_count = sum(error > threshold for error in test_errors)
+
+    metrics = {
+        "training_records": len(anomaly_train),
+        "validation_records": len(anomaly_validation),
+        "test_records": len(test_data),
+        "training_average_reconstruction_error":
+            round(sum(train_errors) / len(train_errors), 6),
+        "test_average_reconstruction_error":
+            round(sum(test_errors) / len(test_errors), 6),
+        "threshold_95_percentile":
+            round(threshold, 6),
+        "test_records_above_threshold":
+            anomaly_count,
+        "test_anomaly_rate_percent":
+            round(100 * anomaly_count / len(test_errors), 2),
+    }
+
+    if skipped_reason is not None:
+        metrics["threshold_calibration"] = {
+            "available": False,
+            "reason": skipped_reason,
+        }
+        return metrics
+
+    validation_errors = reconstruction_errors(
+        model, scaler, anomaly_validation
+    )
+    metrics["validation_average_reconstruction_error"] = round(
+        sum(validation_errors) / len(validation_errors), 6
+    )
+    metrics["threshold_calibration"] = {
+        "available": True,
+        "calibrated_on": "validation",
+        "evaluated_on": "test",
+        "training_records": len(anomaly_train),
+        "validation_records": len(anomaly_validation),
+        "test_records": len(test_data),
+        "validation_error_statistics": error_statistics(validation_errors),
+        "test_error_statistics": error_statistics(test_errors),
+        "strategies": evaluate_on_test(
+            validation_errors, test_errors, strategies
+        ),
+    }
+    return metrics
+
+
 def main():
     torch.manual_seed(SEED)
 
@@ -446,64 +510,8 @@ def main():
     print()
     print("Training temporary Transformer Autoencoder...")
 
-    anomaly_model, anomaly_scaler = (
-        train_anomaly_model(train_data)
-    )
-
-    train_errors = reconstruction_errors(
-        anomaly_model,
-        anomaly_scaler,
-        train_data
-    )
-
-    test_errors = reconstruction_errors(
-        anomaly_model,
-        anomaly_scaler,
-        test_data
-    )
-
-    sorted_errors = sorted(train_errors)
-
-    threshold_index = int(
-        0.95 * (len(sorted_errors) - 1)
-    )
-
-    threshold = sorted_errors[
-        threshold_index
-    ]
-
-    anomaly_count = sum(
-        error > threshold
-        for error in test_errors
-    )
-
-    train_average = (
-        sum(train_errors)
-        / len(train_errors)
-    )
-
-    test_average = (
-        sum(test_errors)
-        / len(test_errors)
-    )
-
-    anomaly_rate = (
-        100 * anomaly_count
-        / len(test_errors)
-    )
-
-    anomaly_metrics = {
-        "training_average_reconstruction_error":
-            round(train_average, 6),
-        "test_average_reconstruction_error":
-            round(test_average, 6),
-        "threshold_95_percentile":
-            round(threshold, 6),
-        "test_records_above_threshold":
-            anomaly_count,
-        "test_anomaly_rate_percent":
-            round(anomaly_rate, 2)
-    }
+    anomaly_metrics = evaluate_anomaly(train_data, test_data)
+    calibration_results = anomaly_metrics["threshold_calibration"]
 
     print()
     print("ANOMALY RESULTS")
@@ -517,21 +525,40 @@ def main():
         f"{anomaly_metrics['test_average_reconstruction_error']}"
     )
     print(
-        f"95% threshold: "
+        f"95% threshold (training errors): "
         f"{anomaly_metrics['threshold_95_percentile']}"
     )
     print(
         f"Test records above threshold: "
-        f"{anomaly_count}/{len(test_errors)}"
+        f"{anomaly_metrics['test_records_above_threshold']}/{len(test_data)}"
     )
     print(
         f"Test anomaly rate: "
         f"{anomaly_metrics['test_anomaly_rate_percent']}%"
     )
 
+    if calibration_results["available"]:
+        print()
+        print(
+            "Thresholds calibrated on validation, scored on test "
+            f"({calibration_results['validation_records']} validation, "
+            f"{calibration_results['test_records']} test records):"
+        )
+        for row in calibration_results["strategies"]:
+            print(
+                f"  {row['label']:<20} threshold={row['threshold']:.6f} "
+                "validation above="
+                f"{row['validation']['percent_above_threshold']:.1f}% "
+                f"test above={row['test']['percent_above_threshold']:.1f}%"
+            )
+    else:
+        print()
+        print(f"Threshold calibration skipped: {calibration_results['reason']}")
+
     results = {
         "evaluation_type":
-            "Chronological 80/20 holdout",
+            "Chronological 80/20 holdout; anomaly thresholds calibrated "
+            "on a separate validation period",
         "total_complete_records":
             len(data),
         "training_records":
@@ -548,6 +575,8 @@ def main():
             anomaly_metrics,
         "note":
             "Existing trained models were not overwritten. "
+            "Anomaly thresholds were calibrated on validation records "
+            "and evaluated on the unseen test records. "
             "Anomaly precision, recall and F1 require "
             "labelled anomaly records and are not calculated."
     }
