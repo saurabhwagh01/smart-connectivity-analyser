@@ -186,7 +186,6 @@ async function initializeApplication() {
 
     setupButtons();
     await loadDiagnosticProfiles();
-    await loadNetworkInterfaces();
     setupNetworkListeners();
     detectNetworkType();
     applyConnectivityStatusIndicator();
@@ -1870,18 +1869,6 @@ async function startNetworkTest() {
 
     // NEW: profile selection (null = original standard test)
     const profile = getSelectedProfile();
-    const requestedInterface = $("networkInterfaceSelect")?.value || "auto";
-    const interfaceSelection = resolveNetworkInterfaceSelection(
-        requestedInterface,
-        availableNetworkInterfaces
-    );
-    if (!interfaceSelection.ok) {
-        testInProgress = false;
-        setText("testMessage", interfaceSelection.message);
-        showToast(interfaceSelection.message);
-        return;
-    }
-    const selectedInterface = interfaceSelection.value;
     const runsBandwidth =
         !profile ||
         profile.checks.includes("download") ||
@@ -1890,7 +1877,6 @@ async function startNetworkTest() {
 
     setStartButtonBusy(button, true);
     setProfileSelectorDisabled(true);
-    setNetworkInterfaceSelectorDisabled(true);
     renderProfileResultLoading(profile);
 
     setText(
@@ -1953,14 +1939,11 @@ async function startNetworkTest() {
 
         const [dnsResult, backendResult, bandwidthResult, protocolResult] =
             await Promise.all([
-    dnsPromise,
-    runBackendNetworkQualityTest(
-        profile?.id ?? null,
-        selectedInterface
-    ),
-    bandwidthPromise,
-    protocolPromise
-]);
+                dnsPromise,
+                runBackendNetworkQualityTest(profile?.id ?? null),
+                bandwidthPromise,
+                protocolPromise
+            ]);
 
         if (activeDiagnosticCancelled) return;
 
@@ -2072,25 +2055,18 @@ async function startNetworkTest() {
         );
         
 
-        } catch (error) {
+    } catch (error) {
         if (!activeDiagnosticCancelled) {
             console.error("Network test failed:", error);
 
-            const detail =
-                error instanceof Error ? error.message : String(error);
-
-            const message = selectedInterface !== "auto"
-                ? `Network interface diagnostic failed: ${detail}`
-                : "Network test failed. Check that the backend server is running and you are connected to the internet, then try again.";
-
-            setText("testMessage", message);
-
-            showToast(
-                selectedInterface !== "auto"
-                    ? detail
-                    : "Network test failed."
+            setText(
+                "testMessage",
+                "Network test failed. Check that the backend server is running and you are connected to the internet, then try again."
             );
+
+            showToast("Network test failed.");
         }
+
     } finally {
         if (activeDiagnosticCancelled) cancelRunningProgressStages();
         const cancelButton = $("cancelNetworkTest");
@@ -2106,7 +2082,6 @@ async function startNetworkTest() {
 
         setStartButtonBusy(button, false);
         setProfileSelectorDisabled(false);
-        setNetworkInterfaceSelectorDisabled(false);
 
         if (profile && outcome === null) {
             renderProfileResultStopped();
@@ -2383,79 +2358,33 @@ function describeOutcome(profile, outcome) {
    BACKEND NETWORK QUALITY
    ========================================================= */
 
-function buildNetworkQualityStreamUrl(
-    apiBase,
-    profileId = null,
-    interfaceId = "auto"
-) {
-    const base = apiBase.endsWith("/")
-        ? apiBase.slice(0, -1)
-        : apiBase;
-
+function buildNetworkQualityStreamUrl(apiBase, profileId = null) {
+    const base = apiBase.endsWith("/") ? apiBase.slice(0, -1) : apiBase;
     const params = new URLSearchParams();
-
     if (profileId) params.set("profile", profileId);
-    if (interfaceId && interfaceId !== "auto") {
-        params.set("interface", interfaceId);
-    }
-
     const query = params.toString();
     return `${base}/network-quality/stream${query ? `?${query}` : ""}`;
 }
 
-function buildNetworkQualityJsonUrl(
-    apiBase,
-    profileId = null,
-    interfaceId = "auto"
-) {
-    const base = apiBase.endsWith("/")
-        ? apiBase.slice(0, -1)
-        : apiBase;
-
-    const params = new URLSearchParams();
-
-    if (profileId) params.set("profile", profileId);
-    if (interfaceId && interfaceId !== "auto") {
-        params.set("interface", interfaceId);
-    }
-
-    // Match encodeURIComponent-style URL encoding used by the legacy JSON
-    // endpoint: spaces must be %20 rather than URLSearchParams' "+".
-    const query = params.toString().replace(/\+/g, "%20");
-    return `${base}/network-quality${query ? `?${query}` : ""}`;
+function buildNetworkQualityJsonUrl(apiBase, profileId = null) {
+    const base = apiBase.endsWith("/") ? apiBase.slice(0, -1) : apiBase;
+    const query = profileId ? `?profile=${encodeURIComponent(profileId)}` : "";
+    return `${base}/network-quality${query}`;
 }
 
-async function fetchNetworkQualityJson(
-    profileId = null,
-    fetchImpl = fetch,
-    interfaceId = "auto"
-) {
+async function fetchNetworkQualityJson(profileId = null, fetchImpl = fetch) {
     const controller = new AbortController();
     activeDiagnosticAbortControllers.add(controller);
-
     try {
-        const response = await fetchImpl(
-            buildNetworkQualityJsonUrl(
-                API_BASE,
-                profileId,
-                interfaceId
-            ),
-            {
-                method: "GET",
-                cache: "no-store",
-                signal: controller.signal
-            }
-        );
-
+        const response = await fetchImpl(buildNetworkQualityJsonUrl(API_BASE, profileId), {
+            method: "GET",
+            cache: "no-store",
+            signal: controller.signal
+        });
         if (!response.ok) {
             const detail = await readApiError(response);
-            lastBackendError = detail;
-
-            throw new Error(
-                detail || `Network quality API returned ${response.status}`
-            );
+            throw new Error(detail || `Network quality API returned ${response.status}`);
         }
-
         const data = await response.json();
         return data.metrics || data.data || data;
     } finally {
@@ -2572,225 +2501,36 @@ function requestNetworkQualityWithProgress(
     });
 }
 
-
-let availableNetworkInterfaces = [
-    {
-        id: "auto",
-        name: "Automatic (System default)",
-        status: "active",
-        is_default: true
-    }
-];
-
-function normalizeNetworkInterfaces(data) {
-    if (!data || data.supported !== true || !Array.isArray(data.interfaces)) {
-        return [];
-    }
-
-    const choices = data.interfaces.filter((item) =>
-        item &&
-        typeof item.id === "string" &&
-        typeof item.name === "string" &&
-        (
-            item.id === "auto" ||
-            ["connected", "disconnected"].includes(item.status)
-        )
-    );
-
-    const automatic = choices.find((item) => item.id === "auto") || {
-        id: "auto",
-        name: "Automatic (System default)",
-        status: "active",
-        is_default: true
-    };
-
-    return [
-        automatic,
-        ...choices.filter((item) => item.id !== "auto")
-    ];
-}
-
-function resolveNetworkInterfaceSelection(
-    selectedId,
-    interfaces = availableNetworkInterfaces
-) {
-    if (!selectedId || selectedId === "auto") {
-        return { ok: true, value: "auto" };
-    }
-
-    const selected = interfaces.find((item) => item.id === selectedId);
-
-    if (!selected) {
-        return {
-            ok: false,
-            value: "auto",
-            message: "That network interface is no longer available. Refresh the page or choose Automatic (System default)."
-        };
-    }
-
-    if (selected.status !== "connected") {
-        return {
-            ok: false,
-            value: "auto",
-            message: `Network interface "${selected.name}" is disconnected. Reconnect it or choose Automatic (System default).`
-        };
-    }
-
-    return { ok: true, value: selected.id };
-}
-
-async function loadNetworkInterfaces(fetchInterfaces = fetch) {
-    const section = $("network-interface-section");
-    const select = $("networkInterfaceSelect");
-
-    if (!section || !select) return [];
-
-    section.hidden = true;
-
-    availableNetworkInterfaces = [{
-        id: "auto",
-        name: "Automatic (System default)",
-        status: "active",
-        is_default: true
-    }];
-
-    try {
-        const response = await fetchInterfaces(
-            `${API_BASE}/network-interfaces`,
-            {
-                method: "GET",
-                cache: "no-store"
-            }
-        );
-
-        if (!response.ok) return [];
-
-        const data = await response.json();
-
-        availableNetworkInterfaces = normalizeNetworkInterfaces(data);
-
-        if (availableNetworkInterfaces.length <= 1) return [];
-
-        select.replaceChildren();
-
-        availableNetworkInterfaces.forEach((item) => {
-            const option = document.createElement("option");
-
-            option.value = item.id;
-            option.textContent = item.status === "disconnected"
-                ? `${item.name} (Disconnected)`
-                : item.name;
-
-            option.disabled =
-                item.id !== "auto" && item.status !== "connected";
-
-            select.append(option);
-        });
-
-        select.value = "auto";
-        section.hidden = false;
-
-        return availableNetworkInterfaces;
-    } catch (error) {
-        console.warn(
-            "Network interface discovery unavailable:",
-            error.message
-        );
-
-        availableNetworkInterfaces = [{
-            id: "auto",
-            name: "Automatic (System default)",
-            status: "active",
-            is_default: true
-        }];
-
-        return [];
-    }
-}
-
-function setNetworkInterfaceSelectorDisabled(disabled) {
-    const select = $("networkInterfaceSelect");
-
-    if (select) {
-        select.disabled = disabled;
-    }
-}
-
-function buildNetworkQualityUrl(
-    apiBase,
-    profileId = null,
-    interfaceId = "auto"
-) {
-    const params = new URLSearchParams();
-
-    if (profileId) {
-        params.set("profile", profileId);
-    }
-
-    if (interfaceId && interfaceId !== "auto") {
-        params.set("interface", interfaceId);
-    }
-
-    const query = params.toString();
-    const base = apiBase.replace(/\/$/, "");
-
-    return `${base}/network-quality${query ? `?${query}` : ""}`;
-}
-
-async function runBackendNetworkQualityTest(
-    profileId = null,
-    interfaceId = "auto"
-) {
+async function runBackendNetworkQualityTest(profileId = null) {
     lastBackendError = null;
     updateDiagnosticProgress("Ping", "started");
 
     try {
-        const data = await requestNetworkQualityWithProgress(
-            profileId,
-            {
-                onProgress: (stage, status) => {
-                    if (stage === "ping") {
-                        updateDiagnosticProgress("Ping", status);
-                    }
-                },
-                interfaceId
+        const data = await requestNetworkQualityWithProgress(profileId, {
+            onProgress: (stage, status) => {
+                if (stage === "ping") {
+                    updateDiagnosticProgress("Ping", status);
+                }
             }
-        );
-
+        });
         if (activeDiagnosticCancelled) {
             updateDiagnosticProgress("Ping", "cancelled");
             return null;
         }
-
         updateDiagnosticProgress("Ping", "completed");
         console.log("Backend network quality:", data);
-
         return data;
     } catch (error) {
         if (!activeDiagnosticCancelled) {
-            lastBackendError =
-                lastBackendError ||
-                error.message ||
-                "Network quality diagnostic failed.";
-
+            lastBackendError = error.message || "Network quality diagnostic failed.";
             updateDiagnosticProgress("Ping", "failed");
-
-            console.warn(
-                "Backend network-quality endpoint unavailable:",
-                lastBackendError
-            );
-
-            if (interfaceId && interfaceId !== "auto") {
-                throw new Error(lastBackendError);
-            }
+            console.warn("Backend network-quality endpoint unavailable:", lastBackendError);
         } else {
             updateDiagnosticProgress("Ping", "cancelled");
         }
-
         return null;
     }
 }
-
 
 async function runBackendDnsCheck() {
     const controller = new AbortController();
@@ -4548,10 +4288,6 @@ if (typeof module !== "undefined" && module.exports) {
         applyBandwidthMetrics,
         hasNewMeasurements,
         runBackendNetworkQualityTest,
-        normalizeNetworkInterfaces,
-        resolveNetworkInterfaceSelection,
-        loadNetworkInterfaces,
-        buildNetworkQualityUrl,
         applyBackendMetrics,
         getCurrentMetrics: () => currentMetrics
     };

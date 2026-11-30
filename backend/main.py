@@ -42,7 +42,6 @@ from contextlib import closing, contextmanager
 import json
 import logging
 import math
-import ipaddress
 import sys
 
 import platform
@@ -56,13 +55,6 @@ import statistics
 from datetime import date, datetime, timedelta, timezone
 
 from backend.dns_check import check_dns
-
-try:
-    import psutil
-except ImportError:  # Automatic diagnostics must remain available without interface metadata.
-    psutil = None
-
-logger = logging.getLogger(__name__)
 
 # ============================================================
 # AI MODEL IMPORTS
@@ -845,108 +837,15 @@ def parse_ping_output(output):
     return ping_times, packet_loss
 
 
+def build_ping_command(target, packet_count, timeout_seconds, system):
+    """Return the ping command for the given operating system.
 
-# ============================================================
-# NETWORK INTERFACE DISCOVERY AND VALIDATION
-# ============================================================
-
-def _has_usable_ipv4(addresses):
-    """The ping diagnostic targets IPv4, so only IPv4-capable adapters are selectable."""
-    for address in addresses:
-        if address.family != socket.AF_INET:
-            continue
-        try:
-            parsed = ipaddress.ip_address(address.address)
-        except (ValueError, TypeError):
-            continue
-        if not parsed.is_loopback and not parsed.is_unspecified and not parsed.is_link_local:
-            return True
-    return False
-
-
-def discover_network_interfaces():
-    """Return only interface names and link state on platforms that support binding."""
-    automatic = {
-        "id": "auto",
-        "name": "Automatic (System default)",
-        "status": "active",
-        "is_default": True,
-    }
-    system = platform.system()
-    if system not in {"Linux", "Darwin"} or psutil is None:
-        return {"supported": False, "interfaces": [automatic], "selected": "auto"}
-
-    try:
-        stats = psutil.net_if_stats()
-        addresses = psutil.net_if_addrs()
-        interfaces = [automatic]
-
-        for name, adapter_addresses in addresses.items():
-            if not name or name.lower() in {"lo", "lo0", "loopback"}:
-                continue
-            if not _has_usable_ipv4(adapter_addresses):
-                continue
-
-            adapter_stats = stats.get(name)
-            if adapter_stats is None:
-                continue
-
-            interfaces.append({
-                "id": name,
-                "name": name,
-                "status": "connected" if adapter_stats.isup else "disconnected",
-                "is_default": False,
-            })
-
-        return {"supported": True, "interfaces": interfaces, "selected": "auto"}
-    except Exception:
-        logger.exception("Network interface discovery failed")
-        return {"supported": False, "interfaces": [automatic], "selected": "auto"}
-
-
-def validate_network_interface(interface_name=None):
-    """Return 'auto' or a currently-up, IPv4-capable interface identifier."""
-    if interface_name is None or str(interface_name).strip().lower() in {"", "auto", "default"}:
-        return "auto"
-
-    requested = str(interface_name).strip()
-    discovery = discover_network_interfaces()
-    if not discovery.get("supported"):
-        raise HTTPException(
-            status_code=400,
-            detail="Selecting a network interface is not supported on this platform. Omit the interface parameter to use automatic routing.",
-        )
-
-    match = next(
-        (item for item in discovery.get("interfaces", []) if item.get("id") == requested),
-        None,
-    )
-    if match is None:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Network interface '{requested}' is no longer available. Refresh the interface list or use Automatic (System default).",
-        )
-    if match.get("status") != "connected":
-        raise HTTPException(
-            status_code=400,
-            detail=f"Network interface '{requested}' is disconnected. Reconnect it or use Automatic (System default).",
-        )
-    return match["id"]
-
-
-@app.get("/api/network-interfaces")
-def get_network_interfaces():
-    """List selectable adapters without returning IP or hardware addresses."""
-    return discover_network_interfaces()
-
-
-def build_ping_command(target, packet_count, timeout_seconds, system, interface=None):
-    """Build an IPv4 ping command, optionally bound to a supported interface."""
-    selected = interface not in (None, "", "auto", "default")
-    if selected and system not in {"Linux", "Darwin"}:
-        raise ValueError(f"Interface binding is not supported by this platform's IPv4 ping command: {system}")
-
+    system is a platform.system() value: "Windows", "Linux" or
+    "Darwin" (macOS). The target goes last, because macOS stops
+    reading options at the first non-option argument.
+    """
     if system == "Windows":
+        # -n: number of pings, -w: reply timeout in milliseconds.
         return [
             "ping",
             "-n", str(packet_count),
@@ -955,25 +854,22 @@ def build_ping_command(target, packet_count, timeout_seconds, system, interface=
         ]
 
     if system == "Darwin":
-        command = [
+        # -c: number of pings, -W: reply timeout in milliseconds.
+        return [
             "ping",
             "-c", str(packet_count),
             "-W", str(timeout_seconds * 1000),
+            target,
         ]
-        if selected:
-            command.extend(["-b", interface])
-        command.append(target)
-        return command
 
-    command = [
+    # Linux and other Unix-like systems.
+    # -c: number of pings, -W: reply timeout in seconds.
+    return [
         "ping",
         "-c", str(packet_count),
         "-W", str(timeout_seconds),
+        target,
     ]
-    if selected:
-        command.extend(["-I", interface])
-    command.append(target)
-    return command
 
 
 TCP_PROBE_PORT = 443
@@ -1019,7 +915,6 @@ def measure_with_tcp_fallback(target, packet_count, timeout_seconds, ping_error)
     return summarize_ping(target, packet_count, probe_times, packet_loss, "tcp")
 
 
-
 def build_ping_result(target, packet_count, output, stderr=""):
     """Convert ping output into the legacy network-quality response shape."""
     ping_times, packet_loss = parse_ping_output(output)
@@ -1030,7 +925,9 @@ def build_ping_result(target, packet_count, output, stderr=""):
             status_code=503, detail=f"Ping measurement failed: {reason}"
         )
 
-    # The summary is authoritative for packet counts.
+    # The summary is authoritative for packet counts. Individual reply
+    # lines provide latency samples, but some ping implementations or
+    # captured outputs may omit one or more reply details.
     reported_received = parse_received_packet_count(output)
     received_count = (
         reported_received if reported_received is not None else len(ping_times)
@@ -1044,23 +941,13 @@ def build_ping_result(target, packet_count, output, stderr=""):
     return result
 
 
-def measure_ping(packet_count=DEFAULT_PACKET_COUNT, interface=None):
-    """Run ping, optionally bound to a validated adapter.
-
-    TCP fallback is retained for automatic mode only.
-    """
+def measure_ping(packet_count=DEFAULT_PACKET_COUNT):
+    """Run ping, falling back to TCP probes when ICMP is unavailable."""
     target = "1.1.1.1"
     timeout_seconds = 2
-    selected_interface = validate_network_interface(interface)
-
     command = build_ping_command(
-        target,
-        packet_count,
-        timeout_seconds,
-        platform.system(),
-        interface=selected_interface,
+        target, packet_count, timeout_seconds, platform.system()
     )
-
     subprocess_timeout = max(30, packet_count * 2 + 10)
 
     try:
@@ -1070,72 +957,29 @@ def measure_ping(packet_count=DEFAULT_PACKET_COUNT, interface=None):
             text=True,
             timeout=subprocess_timeout,
         )
-
-        if selected_interface != "auto":
-            validate_network_interface(selected_interface)
-
-    except HTTPException:
-        raise
-
     except FileNotFoundError:
-        if selected_interface != "auto":
-            raise HTTPException(
-                status_code=503,
-                detail=(
-                    "The ping command is not available; selected-interface "
-                    "diagnostics cannot run without it."
-                ),
-            )
-
         return measure_with_tcp_fallback(
-            target,
-            packet_count,
-            timeout_seconds,
+            target, packet_count, timeout_seconds,
             "The ping command is not available on this server.",
         )
-
     except subprocess.TimeoutExpired:
-        if selected_interface != "auto":
-            validate_network_interface(selected_interface)
-
-        raise HTTPException(
-            status_code=504,
-            detail="Ping measurement timed out.",
-        )
-
+        raise HTTPException(status_code=504, detail="Ping measurement timed out.")
     except Exception as error:
-        if selected_interface != "auto":
-            validate_network_interface(selected_interface)
-
         raise HTTPException(
-            status_code=500,
-            detail=f"Ping measurement failed: {error}",
+            status_code=500, detail=f"Ping measurement failed: {error}"
         )
 
     try:
         return build_ping_result(
             target, packet_count, process.stdout, process.stderr
         )
-
     except HTTPException as error:
         if error.status_code != 503:
             raise
-
-        if selected_interface != "auto":
-            validate_network_interface(selected_interface)
-            raise HTTPException(
-                status_code=503,
-                detail=(
-                    f"Ping measurement failed on interface "
-                    f"'{selected_interface}': {error.detail}. "
-                    "TCP fallback is disabled because it cannot be bound "
-                    "to the selected interface."
-                ),
-            )
-
         return measure_with_tcp_fallback(
             target, packet_count, timeout_seconds, error.detail
         )
+
 
 async def _stop_ping_process(process):
     """Terminate and reap a child ping process when a stream is cancelled."""
@@ -1417,15 +1261,10 @@ def network_quality_stream(
 
 
 @app.get("/api/network-quality")
-def network_quality(
-    profile: str | None = Query(default=None),
-    interface: str | None = Query(default=None, max_length=128),
-):
-    # Preserve the original call signature when no interface was supplied.
+def network_quality(profile: str | None = Query(default=None)):
+    # No profile: exactly the original behaviour (backward compatible).
     if profile is None:
-        if interface is None:
-            return measure_ping(DEFAULT_PACKET_COUNT)
-        return measure_ping(DEFAULT_PACKET_COUNT, interface=interface)
+        return measure_ping(DEFAULT_PACKET_COUNT)
 
     try:
         selected = get_profile(profile)
@@ -1439,12 +1278,7 @@ def network_quality(
             },
         )
 
-    ping_result = (
-        measure_ping(selected.packet_count)
-        if interface is None
-        else measure_ping(selected.packet_count, interface=interface)
-    )
-    return build_profile_result(selected, ping_result)
+    return build_profile_result(selected, measure_ping(selected.packet_count))
 
 
 # ============================================================
