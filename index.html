@@ -621,17 +621,57 @@
 ></p>
 
 <p
+    id="historyLoadingState"
+    class="history-empty-state history-loading-state"
+    role="status"
+    hidden
+>
+    <span class="history-loading-spinner" aria-hidden="true"></span>
+    Loading network history…
+</p>
+
+<div
     id="historyEmptyState"
     class="history-empty-state"
     role="status"
     hidden
 >
-    No network history records match the selected filters.
-</p>
+    <p id="historyEmptyStateText" class="history-empty-state-text">
+        No network history records match the selected filters.
+    </p>
+    <div class="history-empty-state-actions">
+        <button
+            id="historyEmptyRunTest"
+            type="button"
+            class="control-btn history-empty-state-button"
+        >
+            Run a network test
+        </button>
+        <button
+            id="historyEmptyClearFilters"
+            type="button"
+            class="control-btn history-empty-state-button"
+            hidden
+        >
+            Clear filters
+        </button>
+    </div>
+</div>
 
-<p id="historyErrorState" class="history-empty-state history-error-state" role="alert" hidden>
-    Network history is temporarily unavailable. Check the backend connection and try again.
-</p>
+<div id="historyErrorState" class="history-empty-state history-error-state" role="alert" hidden>
+    <p class="history-empty-state-text">
+        Network history is temporarily unavailable. Check the backend connection and try again.
+    </p>
+    <div class="history-empty-state-actions">
+        <button
+            id="historyErrorRetry"
+            type="button"
+            class="control-btn history-empty-state-button"
+        >
+            Try again
+        </button>
+    </div>
+</div>
 
 
     <div class="chart-container" id="historyChartContainer">
