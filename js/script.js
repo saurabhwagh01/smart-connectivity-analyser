@@ -388,6 +388,23 @@ function setupButtons() {
         resetNetworkHistoryFilters
     );
 
+    // History empty/error state next actions (Issue #142).
+    // Run a test reuses the dashboard's own Start Test control;
+    // Clear filters reuses the existing reset, which reloads
+    // history; Try again re-runs the failed history request.
+    $("historyEmptyRunTest")?.addEventListener("click", () => {
+        $("startTest")?.click();
+    });
+
+    $("historyEmptyClearFilters")?.addEventListener(
+        "click",
+        resetNetworkHistoryFilters
+    );
+
+    $("historyErrorRetry")?.addEventListener("click", () => {
+        void loadNetworkHistory();
+    });
+
     $("detectLocation")?.addEventListener(
         "click",
         detectLocation
@@ -1647,6 +1664,134 @@ function validateHistoryFilterValues({
 }
 
 
+/* =========================================================
+   HISTORY EMPTY / LOADING / ERROR STATES (Issue #142)
+   Empty, loading, and error states must be visually and
+   semantically distinct, and an empty result must never be
+   presented as if measurements existed. A "no records yet"
+   result (default view, nothing saved) is a different
+   situation from "no records match the filters", so each
+   gets its own message and next action.
+   ========================================================= */
+
+function hasHistoryFilterValue(value) {
+    return (
+        value !== null &&
+        value !== undefined &&
+        String(value).trim() !== ""
+    );
+}
+
+/**
+ * True when the current history view is narrowed by the user:
+ * a date or score filter, or a time window other than the
+ * default "recent" view / "all". The metric selector is a
+ * display choice, not a filter, so it does not count.
+ */
+function historyFiltersActive(filters = {}) {
+    const {
+        range = "recent",
+        startDate = "",
+        endDate = "",
+        minScore = "",
+        maxScore = ""
+    } = filters || {};
+
+    if (
+        hasHistoryFilterValue(startDate) ||
+        hasHistoryFilterValue(endDate) ||
+        hasHistoryFilterValue(minScore) ||
+        hasHistoryFilterValue(maxScore)
+    ) {
+        return true;
+    }
+
+    return ["1h", "24h", "7d"].includes(range);
+}
+
+const HISTORY_EMPTY_STATE_COPY = {
+    "no-records": {
+        message:
+            "No recent network history yet. Run a network test and your results — and the chart — will appear here.",
+        showRunTest: true,
+        showClearFilters: false
+    },
+    filtered: {
+        message:
+            "No network history records match the selected filters.",
+        showRunTest: false,
+        showClearFilters: true
+    }
+};
+
+/**
+ * Resolve which empty state to show. Pure: no DOM access, so it
+ * is unit-testable in Node.
+ */
+function resolveHistoryEmptyState(filters = {}) {
+    const variant = historyFiltersActive(filters)
+        ? "filtered"
+        : "no-records";
+
+    return {
+        variant,
+        ...HISTORY_EMPTY_STATE_COPY[variant]
+    };
+}
+
+/**
+ * Show the empty state for the current filters and reveal only
+ * the next action that fits: run a test when nothing is saved
+ * yet, clear the filters when the filters hid every record.
+ */
+function setHistoryEmptyState(filters = {}) {
+    const resolved = resolveHistoryEmptyState(filters);
+    const emptyState = $("historyEmptyState");
+    const text = $("historyEmptyStateText");
+    const runTestButton = $("historyEmptyRunTest");
+    const clearFiltersButton = $("historyEmptyClearFilters");
+
+    if (text) text.textContent = resolved.message;
+    if (runTestButton) {
+        runTestButton.hidden = !resolved.showRunTest;
+    }
+    if (clearFiltersButton) {
+        clearFiltersButton.hidden = !resolved.showClearFilters;
+    }
+    if (emptyState) emptyState.hidden = false;
+
+    return resolved;
+}
+
+/**
+ * Show or hide the history loading state. While loading, the
+ * empty and error states are hidden so a stale result is never
+ * mistaken for the outcome of the request in flight, and the
+ * history section is marked busy for assistive technology.
+ */
+function setHistoryLoadingState(loading) {
+    const loadingState = $("historyLoadingState");
+    const section = $("history");
+
+    if (loadingState) loadingState.hidden = !loading;
+
+    if (section) {
+        if (loading) {
+            section.setAttribute("aria-busy", "true");
+        } else if (typeof section.removeAttribute === "function") {
+            section.removeAttribute("aria-busy");
+        }
+    }
+
+    if (loading) {
+        const emptyState = $("historyEmptyState");
+        const errorState = $("historyErrorState");
+        if (emptyState) emptyState.hidden = true;
+        if (errorState) errorState.hidden = true;
+    }
+}
+
+
 function setHistoryFilterMessage(message, isError = false) {
     const element = $("historyFilterMessage");
 
@@ -1946,6 +2091,10 @@ async function loadNetworkHistory(range = null) {
         return;
     }
 
+    // A new request is in flight: hide any stale empty/error
+    // result and show the distinct loading state instead.
+    setHistoryLoadingState(true);
+
     const filters = validation.filters;
     const params = new URLSearchParams();
 
@@ -2020,9 +2169,18 @@ async function loadNetworkHistory(range = null) {
                 canvasContainer.hidden = true;
             }
 
-            if (emptyState) {
-                emptyState.hidden = false;
-            }
+            setHistoryLoadingState(false);
+
+            // No records at all is a different situation from
+            // records hidden by the active filters: each gets
+            // its own message and next action.
+            setHistoryEmptyState({
+                range: selectedRange,
+                startDate: filters.startDate,
+                endDate: filters.endDate,
+                minScore: filters.minScore,
+                maxScore: filters.maxScore
+            });
 
             updateSessionStatistics();
 
@@ -2034,6 +2192,8 @@ async function loadNetworkHistory(range = null) {
         if (canvasContainer) {
             canvasContainer.hidden = false;
         }
+
+        setHistoryLoadingState(false);
 
         if (emptyState) {
             emptyState.hidden = true;
@@ -2090,6 +2250,8 @@ async function loadNetworkHistory(range = null) {
         renderHistoryRecords([]);
 
         updateHistoryChart([], "all");
+
+        setHistoryLoadingState(false);
 
         if (canvasContainer) {
             canvasContainer.hidden = true;
@@ -5313,6 +5475,11 @@ if (typeof module !== "undefined" && module.exports) {
         handleConnectivityTransition,
         formatAnomalyMetric,
         loadNetworkHistory,
+        historyFiltersActive,
+        resolveHistoryEmptyState,
+        setHistoryEmptyState,
+        setHistoryLoadingState,
+        setupButtons,
         normalizeHistoryItem,
         renderHistoryRecords,
         updateHistorySelectionControls,
