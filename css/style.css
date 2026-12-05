@@ -768,10 +768,35 @@ a:focus-visible,
 button:focus-visible,
 select:focus-visible,
 input:focus-visible,
+textarea:focus-visible,
 summary:focus-visible,
+[role="button"]:focus-visible,
+[role="menuitem"]:focus-visible,
+[role="tab"]:focus-visible,
+[role="switch"]:focus-visible,
+[contenteditable="true"]:focus-visible,
 [tabindex]:not([tabindex="-1"]):focus-visible {
     outline: 3px solid var(--focus-ring);
     outline-offset: 2px;
+}
+
+/* Keep focus visible when users rely on Windows High Contrast mode. */
+@media (forced-colors: active) {
+    a:focus-visible,
+    button:focus-visible,
+    select:focus-visible,
+    input:focus-visible,
+    textarea:focus-visible,
+    summary:focus-visible,
+    [role="button"]:focus-visible,
+    [role="menuitem"]:focus-visible,
+    [role="tab"]:focus-visible,
+    [role="switch"]:focus-visible,
+    [contenteditable="true"]:focus-visible,
+    [tabindex]:not([tabindex="-1"]):focus-visible {
+        outline: 2px solid Highlight;
+        outline-offset: 2px;
+    }
 }
 
 /* The map sits inside an overflow:hidden frame, so draw its ring inside. */
