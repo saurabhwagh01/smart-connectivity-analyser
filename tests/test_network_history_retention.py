@@ -177,6 +177,35 @@ def test_delete_all_reports_count_and_leaves_empty_history(client):
     assert client.get("/api/network-history?range=all").json() == []
 
 
+def test_delete_all_database_failure_returns_safe_error(
+    client, tmp_path, monkeypatch
+):
+    path = tmp_path / "history-without-table.db"
+    sqlite3.connect(path).close()
+    monkeypatch.setattr(main, "DB_PATH", path)
+
+    response = client.delete("/api/network-history")
+
+    assert response.status_code == 500
+    assert response.json() == {"detail": main.HISTORY_DELETE_ERROR}
+    assert "no such table" not in response.text.lower()
+
+
+def test_retention_setting_persists_across_reads(client):
+    put_response = client.put(
+        "/api/network-history/retention",
+        json={"retention_days": 90},
+    )
+    assert put_response.status_code == 200
+
+    get_response = client.get("/api/network-history/retention")
+    assert get_response.status_code == 200
+    assert get_response.json() == {
+        "retention_days": 90,
+        "max_retention_days": 3650,
+    }
+
+
 def test_selected_delete_database_failure_returns_safe_error(
     client, tmp_path, monkeypatch
 ):
